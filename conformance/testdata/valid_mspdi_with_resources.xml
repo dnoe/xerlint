@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Project xmlns="http://schemas.microsoft.com/project">
+  <Title>Pump Station</Title>
+  <StartDate>2026-11-01T08:00:00</StartDate>
+  <StatusDate>2026-11-01T08:00:00</StatusDate>
+  <MinutesPerDay>480</MinutesPerDay>
+  <Tasks>
+    <Task><UID>1</UID><ID>10</ID><Name>Install Pump</Name><Duration>PT80H0M0S</Duration><EarlyStart>2026-11-02T08:00:00</EarlyStart><EarlyFinish>2026-11-13T17:00:00</EarlyFinish><TotalSlack>0</TotalSlack></Task>
+  </Tasks>
+  <Resources>
+    <Resource><UID>1</UID><Name>Millwright</Name><Initials>MW</Initials><Type>1</Type></Resource>
+  </Resources>
+  <Assignments>
+    <Assignment><UID>1</UID><TaskUID>1</TaskUID><ResourceUID>1</ResourceUID><Work>PT80H0M0S</Work><Cost>9600.00</Cost></Assignment>
+  </Assignments>
+</Project>

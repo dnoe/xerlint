@@ -1,0 +1,217 @@
+package redact
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/dnoe/xerlint/pkg/xer"
+)
+
+type Options struct {
+	Salt       string
+	ScrubCosts bool
+	StripPOBS  bool
+}
+
+type Summary struct {
+	StringsRedacted int `json:"strings_redacted"`
+	CostsScrubbed   int `json:"costs_scrubbed"`
+	POBSRowsRemoved int `json:"pobs_rows_removed"`
+	InputBytes      int `json:"input_bytes"`
+	OutputBytes     int `json:"output_bytes"`
+}
+
+func tokenTag(salt, prefix, orig string) string {
+	s := strings.TrimSpace(orig)
+	if s == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(salt))
+	_, _ = mac.Write([]byte(prefix + ":" + s))
+	sum := mac.Sum(nil)
+	return prefix + "-" + strings.ToUpper(hex.EncodeToString(sum[:3]))
+}
+
+// RedactXER deterministically anonymizes project/WBS/activity/resource/OBS/UDF names
+// and optionally zeroes cost columns while keeping all IDs, foreign keys, logic,
+// calendars, durations, dates, and floats 100% invariant for DCMA analysis.
+func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
+	if len(raw) > xer.MaxScheduleBytes {
+		return nil, Summary{}, fmt.Errorf("%w: %d bytes", xer.ErrTooLarge, len(raw))
+	}
+	if xer.HasUTF16BOM(raw) || bytes.IndexByte(raw, 0) >= 0 {
+		return nil, Summary{}, xer.ErrUnknownDialect
+	}
+	trimmed, _ := xer.StripBOM(raw)
+	wsTrimmed := bytes.TrimLeft(trimmed, " \t\r\n")
+	if !bytes.HasPrefix(wsTrimmed, []byte("ERMHDR")) {
+		return nil, Summary{}, xer.ErrUnknownDialect
+	}
+	if !utf8.Valid(trimmed) {
+		trimmed, _, _, _ = xer.ScanAndRepairEncoding(trimmed, true)
+	}
+
+	salt := opts.Salt
+	if salt == "" {
+		salt = "xerlint-default-salt"
+	}
+
+	sum := Summary{InputBytes: len(raw)}
+	lines := strings.Split(string(trimmed), "\n")
+	var out strings.Builder
+	out.Grow(len(trimmed))
+
+	curTable := ""
+	var fields []string
+	colIdx := map[string]int{}
+	skipPOBS := false
+
+	for idx, rawLine := range lines {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if idx == len(lines)-1 && line == "" {
+			continue
+		}
+
+		if idx == 0 && strings.HasPrefix(line, "ERMHDR\t") {
+			parts := strings.Split(line, "\t")
+			if len(parts) > 4 && parts[4] != "" {
+				parts[4] = "anon-user"
+				sum.StringsRedacted++
+			}
+			if len(parts) > 5 && parts[5] != "" {
+				parts[5] = "ANONDB"
+				sum.StringsRedacted++
+			}
+			if len(parts) > 6 && parts[6] != "" {
+				parts[6] = "Anon User"
+				sum.StringsRedacted++
+			}
+			out.WriteString(strings.Join(parts, "\t"))
+			out.WriteByte('\n')
+			continue
+		}
+
+		if strings.HasPrefix(line, "%T\t") {
+			curTable = strings.TrimSpace(strings.TrimPrefix(line, "%T\t"))
+			fields = nil
+			colIdx = map[string]int{}
+			skipPOBS = opts.StripPOBS && curTable == "POBS"
+			if skipPOBS {
+				continue
+			}
+			out.WriteString(line)
+			out.WriteByte('\n')
+			continue
+		}
+		if line == "%E" || strings.HasPrefix(line, "%E\t") {
+			curTable = ""
+			skipPOBS = false
+			out.WriteString(line)
+			out.WriteByte('\n')
+			continue
+		}
+		if skipPOBS {
+			if strings.HasPrefix(line, "%R\t") {
+				sum.POBSRowsRemoved++
+			}
+			continue
+		}
+
+		if strings.HasPrefix(line, "%F\t") {
+			fields = strings.Split(line[3:], "\t")
+			colIdx = make(map[string]int, len(fields))
+			for i, f := range fields {
+				colIdx[strings.TrimSpace(f)] = i
+			}
+			out.WriteString(line)
+			out.WriteByte('\n')
+			continue
+		}
+
+		if strings.HasPrefix(line, "%R\t") && len(fields) > 0 {
+			vals := strings.Split(line[3:], "\t")
+			redactCol := func(col, prefix string) {
+				if i, ok := colIdx[col]; ok && i < len(vals) && strings.TrimSpace(vals[i]) != "" {
+					vals[i] = tokenTag(salt, prefix, vals[i])
+					sum.StringsRedacted++
+				}
+			}
+			zeroCostCol := func(col string) {
+				if !opts.ScrubCosts {
+					return
+				}
+				if i, ok := colIdx[col]; ok && i < len(vals) && strings.TrimSpace(vals[i]) != "" {
+					vals[i] = "0"
+					sum.CostsScrubbed++
+				}
+			}
+
+			switch curTable {
+			case "PROJECT":
+				redactCol("proj_short_name", "PRJ")
+				redactCol("proj_url", "URL")
+			case "PROJWBS":
+				redactCol("wbs_name", "WBS")
+				redactCol("wbs_short_name", "W")
+			case "TASK":
+				redactCol("task_name", "ACT")
+			case "RSRC":
+				redactCol("rsrc_name", "RSRC")
+				redactCol("rsrc_short_name", "RS")
+				redactCol("email_addr", "EMAIL")
+				redactCol("employee_code", "EMP")
+			case "OBS":
+				redactCol("obs_name", "OBS")
+				redactCol("obs_descr", "OBSDESC")
+			case "ACCOUNT":
+				redactCol("acct_name", "ACCT")
+				redactCol("acct_short_name", "AC")
+				redactCol("acct_descr", "ACCTD")
+			case "ACTVTYPE":
+				redactCol("actv_code_type", "ATYPE")
+			case "ACTVCODE":
+				redactCol("actv_code_name", "ACODE")
+			case "UDFTYPE":
+				redactCol("udf_type_label", "UDFL")
+			case "UDFVALUE":
+				redactCol("udf_text", "UDF")
+			case "DOCUMENT":
+				redactCol("doc_name", "DOC")
+				redactCol("author_name", "AUTH")
+			case "TASKMEMO":
+				redactCol("task_memo", "MEMO")
+			case "TASKRSRC":
+				zeroCostCol("target_cost")
+				zeroCostCol("remain_cost")
+				zeroCostCol("act_reg_cost")
+				zeroCostCol("act_ot_cost")
+				zeroCostCol("cost_per_qty")
+			case "RSRCRATE":
+				zeroCostCol("cost_per_qty")
+			case "PROJCOST":
+				redactCol("cost_name", "COST")
+				redactCol("vendor_name", "VEND")
+				zeroCostCol("target_cost")
+				zeroCostCol("act_cost")
+				zeroCostCol("remain_cost")
+			}
+
+			out.WriteString("%R\t")
+			out.WriteString(strings.Join(vals, "\t"))
+			out.WriteByte('\n')
+			continue
+		}
+
+		out.WriteString(line)
+		out.WriteByte('\n')
+	}
+
+	res := []byte(out.String())
+	sum.OutputBytes = len(res)
+	return res, sum, nil
+}

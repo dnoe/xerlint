@@ -1,0 +1,815 @@
+package dcma
+
+import (
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/dnoe/xerlint/pkg/xer"
+)
+
+type Options struct {
+	MaxDurationDays  int64 // default 44 working days
+	MaxFloatDays     int64 // default 44 working days
+	MaxOpenEndBps    int64 // default 500 (5.00%)
+	MaxLagBps        int64 // default 500 (5.00%)
+	MinFSBps         int64 // default 9000 (90.00%)
+	MaxConstraintBps int64 // default 500 (5.00%)
+	MaxHighFloatBps  int64 // default 500 (5.00%)
+	MaxHighDurBps    int64 // default 500 (5.00%)
+	MaxMissedBps     int64 // default 500 (5.00%)
+	MinCPLIE4        int64 // default 9500 (0.9500)
+	MinBEIE4         int64 // default 9500 (0.9500)
+	RequireResources bool  // if true, DCMA-10 counts in grade even when schedule has 0 TASKRSRC rows
+}
+
+func DefaultOptions() Options {
+	return Options{
+		MaxDurationDays:  44,
+		MaxFloatDays:     44,
+		MaxOpenEndBps:    500,
+		MaxLagBps:        500,
+		MinFSBps:         9000,
+		MaxConstraintBps: 500,
+		MaxHighFloatBps:  500,
+		MaxHighDurBps:    500,
+		MaxMissedBps:     500,
+		MinCPLIE4:        9500,
+		MinBEIE4:         9500,
+	}
+}
+
+type Metric struct {
+	ID                 string   `json:"id"`
+	Name               string   `json:"name"`
+	Category           string   `json:"category"`
+	Applicable         bool     `json:"applicable"`
+	Pass               bool     `json:"pass"`
+	Numerator          int64    `json:"numerator"`
+	Denominator        int64    `json:"denominator"`
+	RatioBps           int64    `json:"ratio_bps,omitempty"`
+	IndexE4            int64    `json:"index_e4,omitempty"`
+	Target             string   `json:"target"`
+	Actual             string   `json:"actual"`
+	Summary            string   `json:"summary"`
+	OffendingTaskCodes []string `json:"offending_task_codes,omitempty"`
+}
+
+type Report struct {
+	TotalActivities      int      `json:"total_activities"`
+	IncompleteActivities int      `json:"incomplete_activities"`
+	CompletedActivities  int      `json:"completed_activities"`
+	TotalRelationships   int      `json:"total_relationships"`
+	ResourceLoaded       bool     `json:"resource_loaded"`
+	BaselineLoaded       bool     `json:"baseline_loaded"`
+	DataDate             string   `json:"data_date,omitempty"`
+	ApplicableChecks     int      `json:"applicable_checks"`
+	PassedChecks         int      `json:"passed_checks"`
+	ScoreBps             int64    `json:"score_bps"`
+	Grade                string   `json:"grade"`
+	CriticalPathMinutes  int64    `json:"critical_path_minutes"`
+	ProjectFloatMinutes  int64    `json:"project_float_minutes"`
+	Metrics              []Metric `json:"metrics"`
+}
+
+func (o Options) withDefaults() Options {
+	d := DefaultOptions()
+	if o.MaxDurationDays <= 0 {
+		o.MaxDurationDays = d.MaxDurationDays
+	}
+	if o.MaxFloatDays <= 0 {
+		o.MaxFloatDays = d.MaxFloatDays
+	}
+	if o.MaxOpenEndBps <= 0 {
+		o.MaxOpenEndBps = d.MaxOpenEndBps
+	}
+	if o.MaxLagBps <= 0 {
+		o.MaxLagBps = d.MaxLagBps
+	}
+	if o.MinFSBps <= 0 {
+		o.MinFSBps = d.MinFSBps
+	}
+	if o.MaxConstraintBps <= 0 {
+		o.MaxConstraintBps = d.MaxConstraintBps
+	}
+	if o.MaxHighFloatBps <= 0 {
+		o.MaxHighFloatBps = d.MaxHighFloatBps
+	}
+	if o.MaxHighDurBps <= 0 {
+		o.MaxHighDurBps = d.MaxHighDurBps
+	}
+	if o.MaxMissedBps <= 0 {
+		o.MaxMissedBps = d.MaxMissedBps
+	}
+	if o.MinCPLIE4 <= 0 {
+		o.MinCPLIE4 = d.MinCPLIE4
+	}
+	if o.MinBEIE4 <= 0 {
+		o.MinBEIE4 = d.MinBEIE4
+	}
+	return o
+}
+
+func isHardConstraint(c string) bool {
+	switch c {
+	case "CS_MSO", "CS_MFO", "CS_MANDSTART", "CS_MANDFIN", "CS_MEO", "CS_MEOA", "CS_ALAP":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMilestoneOrSummaryOrLOE(taskType string) bool {
+	switch taskType {
+	case "TT_Mile", "TT_FinMile", "TT_WBS", "TT_LOE":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSummaryOrLOE(taskType string) bool {
+	return taskType == "TT_WBS" || taskType == "TT_LOE"
+}
+
+func appendLimited(dst []string, val string) []string {
+	if val == "" || len(dst) >= 50 {
+		return dst
+	}
+	for _, x := range dst {
+		if x == val {
+			return dst
+		}
+	}
+	return append(dst, val)
+}
+
+func ratioBps(num, den int64) int64 {
+	if den <= 0 || num <= 0 {
+		return 0
+	}
+	return (num*10000 + den/2) / den
+}
+
+func formatBpsPct(bps int64) string {
+	return fmt.Sprintf("%d.%02d%%", bps/100, bps%100)
+}
+
+// Assess computes the DCMA 14-Point schedule assessment using strictly int64 arithmetic.
+func Assess(doc *xer.Document, opts Options) Report {
+	opts = opts.withDefaults()
+	rep := Report{}
+	if doc == nil {
+		return rep
+	}
+
+	calMap := make(map[string]*xer.Calendar, len(doc.Calendars))
+	var defaultCal *xer.Calendar
+	for i := range doc.Calendars {
+		c := &doc.Calendars[i]
+		calMap[c.ClndrID] = c
+		if c.IsDefault || defaultCal == nil {
+			defaultCal = c
+		}
+	}
+	projMap := make(map[string]*xer.Project, len(doc.Projects))
+	var dataDate *time.Time
+	for i := range doc.Projects {
+		p := &doc.Projects[i]
+		projMap[p.ProjID] = p
+		if p.LastRecalcTime != nil && (dataDate == nil || p.LastRecalcTime.After(*dataDate)) {
+			t := *p.LastRecalcTime
+			dataDate = &t
+			rep.DataDate = p.LastRecalcDate
+		}
+	}
+
+	// Predecessor / Successor maps
+	hasPred := make(map[string]bool, len(doc.Tasks))
+	hasSucc := make(map[string]bool, len(doc.Tasks))
+	var leadsCount, lagsCount, fsCount, sfCount int64
+	var leadCodes, lagCodes []string
+
+	taskByID := make(map[string]xer.Task, len(doc.Tasks))
+	for _, t := range doc.Tasks {
+		taskByID[t.TaskID] = t
+	}
+
+	for _, pr := range doc.Predecessors {
+		hasPred[pr.TaskID] = true
+		hasSucc[pr.PredTaskID] = true
+		label := pr.PredTaskID + "->" + pr.TaskID
+		if pTask, ok := taskByID[pr.PredTaskID]; ok {
+			if sTask, ok2 := taskByID[pr.TaskID]; ok2 {
+				label = pTask.TaskCode + "->" + sTask.TaskCode
+			}
+		}
+		if pr.LagMin < 0 {
+			leadsCount++
+			leadCodes = appendLimited(leadCodes, label)
+		} else if pr.LagMin > 0 {
+			lagsCount++
+			lagCodes = appendLimited(lagCodes, label)
+		}
+		if pr.PredType == "PR_FS" || pr.PredType == "" {
+			fsCount++
+		} else if pr.PredType == "PR_SF" {
+			sfCount++
+		}
+	}
+
+	rsrcAssigned := make(map[string]bool, len(doc.TaskResources))
+	for _, tr := range doc.TaskResources {
+		rsrcAssigned[tr.TaskID] = true
+	}
+
+	var incompleteNonWBS, incompleteLogicEligible, incompleteNoRsrc int64
+	var openEnds, hardCstr, highFloat, negFloat, highDur, invalidDates int64
+	var missedTasks, baselineDue, baselineTotal int64
+	var completedCount, incompleteCount int64
+	var openEndCodes, hardCstrCodes, highFloatCodes, negFloatCodes, highDurCodes, invalidDateCodes, noRsrcCodes, missedCodes []string
+
+	var maxEarlyEnd *time.Time
+	var minCritFloat int64
+	hasCritFloat := false
+
+	for _, t := range doc.Tasks {
+		if t.TaskType == "TT_WBS" {
+			continue
+		}
+		rep.TotalActivities++
+		isComplete := t.StatusCode == "TK_Complete"
+		if isComplete {
+			completedCount++
+		} else {
+			incompleteCount++
+		}
+
+		cal := calMap[t.ClndrID]
+		if cal == nil {
+			cal = defaultCal
+		}
+		minPerDay := int64(480)
+		if cal != nil && cal.MinutesPerDay > 0 {
+			minPerDay = cal.MinutesPerDay
+		}
+
+		if t.TargetEndTime != nil {
+			baselineTotal++
+			if dataDate == nil || !t.TargetEndTime.After(*dataDate) {
+				baselineDue++
+			}
+			if isComplete && t.ActualEndTime != nil && t.ActualEndTime.After(*t.TargetEndTime) {
+				missedTasks++
+				missedCodes = appendLimited(missedCodes, t.TaskCode)
+			} else if !isComplete && dataDate != nil && !t.TargetEndTime.After(*dataDate) {
+				missedTasks++
+				missedCodes = appendLimited(missedCodes, t.TaskCode)
+			}
+		}
+
+		if t.EarlyEndTime != nil && (maxEarlyEnd == nil || t.EarlyEndTime.After(*maxEarlyEnd)) {
+			et := *t.EarlyEndTime
+			maxEarlyEnd = &et
+		}
+
+		// Invalid dates (applies to all tasks)
+		taskInvalidDate := false
+		if p := projMap[t.ProjID]; p != nil && p.LastRecalcTime != nil {
+			dd := *p.LastRecalcTime
+			if (t.ActualStartTime != nil && t.ActualStartTime.After(dd)) || (t.ActualEndTime != nil && t.ActualEndTime.After(dd)) {
+				taskInvalidDate = true
+			}
+			if !isComplete && ((t.EarlyStartTime != nil && t.EarlyStartTime.Before(dd)) || (t.EarlyEndTime != nil && t.EarlyEndTime.Before(dd))) {
+				taskInvalidDate = true
+			}
+		}
+		if (t.EarlyStartTime != nil && t.EarlyEndTime != nil && t.EarlyEndTime.Before(*t.EarlyStartTime)) ||
+			(t.ActualStartTime != nil && t.ActualEndTime != nil && t.ActualEndTime.Before(*t.ActualStartTime)) {
+			taskInvalidDate = true
+		}
+		if taskInvalidDate {
+			invalidDates++
+			invalidDateCodes = appendLimited(invalidDateCodes, t.TaskCode)
+		}
+
+		if isComplete {
+			continue
+		}
+
+		// Incomplete checks
+		incompleteNonWBS++
+		if !isSummaryOrLOE(t.TaskType) {
+			missingPred := !hasPred[t.TaskID] && t.TaskType != "TT_Mile"
+			missingSucc := !hasSucc[t.TaskID] && t.TaskType != "TT_FinMile"
+			if missingPred || missingSucc {
+				openEnds++
+				openEndCodes = appendLimited(openEndCodes, t.TaskCode)
+			}
+			incompleteLogicEligible++
+
+			if t.HasTotalFloat {
+				if !hasCritFloat || t.TotalFloatMin < minCritFloat {
+					minCritFloat = t.TotalFloatMin
+					hasCritFloat = true
+				}
+				if t.TotalFloatMin > opts.MaxFloatDays*minPerDay {
+					highFloat++
+					highFloatCodes = appendLimited(highFloatCodes, t.TaskCode)
+				}
+				if t.TotalFloatMin < 0 {
+					negFloat++
+					negFloatCodes = appendLimited(negFloatCodes, t.TaskCode)
+				}
+			}
+
+			if t.TargetDrtnMin > opts.MaxDurationDays*minPerDay {
+				highDur++
+				highDurCodes = appendLimited(highDurCodes, t.TaskCode)
+			}
+		}
+
+		if isHardConstraint(t.ConstraintType) || isHardConstraint(t.ConstraintType2) {
+			hardCstr++
+			hardCstrCodes = appendLimited(hardCstrCodes, t.TaskCode)
+		}
+
+		if !isMilestoneOrSummaryOrLOE(t.TaskType) && !rsrcAssigned[t.TaskID] && t.PrimaryRsrcID == "" {
+			incompleteNoRsrc++
+			noRsrcCodes = appendLimited(noRsrcCodes, t.TaskCode)
+		}
+	}
+
+	rep.IncompleteActivities = int(incompleteCount)
+	rep.CompletedActivities = int(completedCount)
+	rep.TotalRelationships = len(doc.Predecessors)
+	rep.ResourceLoaded = len(doc.TaskResources) > 0
+	rep.BaselineLoaded = baselineTotal > 0
+
+	// 1. Logic (Open Ends)
+	m1Ratio := ratioBps(openEnds, incompleteLogicEligible)
+	m1 := Metric{
+		ID:                 "DCMA-01",
+		Name:               "Logic (Open Ends)",
+		Category:           "logic",
+		Applicable:         incompleteLogicEligible > 0,
+		Pass:               incompleteLogicEligible == 0 || m1Ratio <= opts.MaxOpenEndBps,
+		Numerator:          openEnds,
+		Denominator:        incompleteLogicEligible,
+		RatioBps:           m1Ratio,
+		Target:             "<= " + formatBpsPct(opts.MaxOpenEndBps),
+		Actual:             formatBpsPct(m1Ratio),
+		Summary:            fmt.Sprintf("%d of %d incomplete activities lack a predecessor or successor", openEnds, incompleteLogicEligible),
+		OffendingTaskCodes: openEndCodes,
+	}
+
+	// 2. Leads
+	relDen := int64(len(doc.Predecessors))
+	m2Ratio := ratioBps(leadsCount, relDen)
+	m2 := Metric{
+		ID:                 "DCMA-02",
+		Name:               "Leads (Negative Lag)",
+		Category:           "logic",
+		Applicable:         relDen > 0,
+		Pass:               leadsCount == 0,
+		Numerator:          leadsCount,
+		Denominator:        relDen,
+		RatioBps:           m2Ratio,
+		Target:             "0 (0.00%)",
+		Actual:             fmt.Sprintf("%d (%s)", leadsCount, formatBpsPct(m2Ratio)),
+		Summary:            fmt.Sprintf("%d relationships use negative lag (leads)", leadsCount),
+		OffendingTaskCodes: leadCodes,
+	}
+
+	// 3. Lags
+	m3Ratio := ratioBps(lagsCount, relDen)
+	m3 := Metric{
+		ID:                 "DCMA-03",
+		Name:               "Lags (Positive Lag)",
+		Category:           "logic",
+		Applicable:         relDen > 0,
+		Pass:               relDen == 0 || m3Ratio <= opts.MaxLagBps,
+		Numerator:          lagsCount,
+		Denominator:        relDen,
+		RatioBps:           m3Ratio,
+		Target:             "<= " + formatBpsPct(opts.MaxLagBps),
+		Actual:             formatBpsPct(m3Ratio),
+		Summary:            fmt.Sprintf("%d of %d relationships use positive lag", lagsCount, relDen),
+		OffendingTaskCodes: lagCodes,
+	}
+
+	// 4. Relationship Types
+	m4Ratio := ratioBps(fsCount, relDen)
+	m4 := Metric{
+		ID:          "DCMA-04",
+		Name:        "Relationship Types (FS %)",
+		Category:    "logic",
+		Applicable:  relDen > 0,
+		Pass:        relDen == 0 || m4Ratio >= opts.MinFSBps,
+		Numerator:   fsCount,
+		Denominator: relDen,
+		RatioBps:    m4Ratio,
+		Target:      ">= " + formatBpsPct(opts.MinFSBps),
+		Actual:      formatBpsPct(m4Ratio),
+		Summary:     fmt.Sprintf("%d of %d relationships are Finish-to-Start (%d Start-to-Finish)", fsCount, relDen, sfCount),
+	}
+
+	// 5. Hard Constraints
+	m5Ratio := ratioBps(hardCstr, incompleteNonWBS)
+	m5 := Metric{
+		ID:                 "DCMA-05",
+		Name:               "Hard Constraints",
+		Category:           "constraints",
+		Applicable:         incompleteNonWBS > 0,
+		Pass:               incompleteNonWBS == 0 || m5Ratio <= opts.MaxConstraintBps,
+		Numerator:          hardCstr,
+		Denominator:        incompleteNonWBS,
+		RatioBps:           m5Ratio,
+		Target:             "<= " + formatBpsPct(opts.MaxConstraintBps),
+		Actual:             formatBpsPct(m5Ratio),
+		Summary:            fmt.Sprintf("%d of %d incomplete activities carry hard constraints", hardCstr, incompleteNonWBS),
+		OffendingTaskCodes: hardCstrCodes,
+	}
+
+	// 6. High Float
+	m6Ratio := ratioBps(highFloat, incompleteLogicEligible)
+	m6 := Metric{
+		ID:                 "DCMA-06",
+		Name:               fmt.Sprintf("High Float (>%dd)", opts.MaxFloatDays),
+		Category:           "float",
+		Applicable:         incompleteLogicEligible > 0,
+		Pass:               incompleteLogicEligible == 0 || m6Ratio <= opts.MaxHighFloatBps,
+		Numerator:          highFloat,
+		Denominator:        incompleteLogicEligible,
+		RatioBps:           m6Ratio,
+		Target:             "<= " + formatBpsPct(opts.MaxHighFloatBps),
+		Actual:             formatBpsPct(m6Ratio),
+		Summary:            fmt.Sprintf("%d incomplete activities exceed %d working days of total float", highFloat, opts.MaxFloatDays),
+		OffendingTaskCodes: highFloatCodes,
+	}
+
+	// 7. Negative Float
+	m7Ratio := ratioBps(negFloat, incompleteLogicEligible)
+	m7 := Metric{
+		ID:                 "DCMA-07",
+		Name:               "Negative Float",
+		Category:           "float",
+		Applicable:         incompleteLogicEligible > 0,
+		Pass:               negFloat == 0,
+		Numerator:          negFloat,
+		Denominator:        incompleteLogicEligible,
+		RatioBps:           m7Ratio,
+		Target:             "0 (0.00%)",
+		Actual:             fmt.Sprintf("%d (%s)", negFloat, formatBpsPct(m7Ratio)),
+		Summary:            fmt.Sprintf("%d incomplete activities show negative total float", negFloat),
+		OffendingTaskCodes: negFloatCodes,
+	}
+
+	// 8. High Duration
+	m8Ratio := ratioBps(highDur, incompleteLogicEligible)
+	m8 := Metric{
+		ID:                 "DCMA-08",
+		Name:               fmt.Sprintf("High Duration (>%dd)", opts.MaxDurationDays),
+		Category:           "duration",
+		Applicable:         incompleteLogicEligible > 0,
+		Pass:               incompleteLogicEligible == 0 || m8Ratio <= opts.MaxHighDurBps,
+		Numerator:          highDur,
+		Denominator:        incompleteLogicEligible,
+		RatioBps:           m8Ratio,
+		Target:             "<= " + formatBpsPct(opts.MaxHighDurBps),
+		Actual:             formatBpsPct(m8Ratio),
+		Summary:            fmt.Sprintf("%d incomplete activities exceed %d working days original duration", highDur, opts.MaxDurationDays),
+		OffendingTaskCodes: highDurCodes,
+	}
+
+	// 9. Invalid Dates
+	allDen := int64(rep.TotalActivities)
+	m9Ratio := ratioBps(invalidDates, allDen)
+	m9 := Metric{
+		ID:                 "DCMA-09",
+		Name:               "Invalid Dates",
+		Category:           "dates",
+		Applicable:         allDen > 0,
+		Pass:               invalidDates == 0,
+		Numerator:          invalidDates,
+		Denominator:        allDen,
+		RatioBps:           m9Ratio,
+		Target:             "0",
+		Actual:             fmt.Sprintf("%d", invalidDates),
+		Summary:            fmt.Sprintf("%d activities have actuals after Data Date, forecasts before Data Date, or inverted dates", invalidDates),
+		OffendingTaskCodes: invalidDateCodes,
+	}
+
+	// 10. Resources
+	rsrcApp := rep.ResourceLoaded || opts.RequireResources
+	m10Ratio := ratioBps(incompleteNoRsrc, incompleteLogicEligible)
+	m10 := Metric{
+		ID:                 "DCMA-10",
+		Name:               "Resource Assignments",
+		Category:           "resources",
+		Applicable:         rsrcApp && incompleteLogicEligible > 0,
+		Pass:               !rsrcApp || incompleteNoRsrc == 0,
+		Numerator:          incompleteNoRsrc,
+		Denominator:        incompleteLogicEligible,
+		RatioBps:           m10Ratio,
+		Target:             "0% missing (when resource-loaded)",
+		Actual:             formatBpsPct(m10Ratio),
+		Summary:            fmt.Sprintf("%d incomplete non-milestone activities lack resource assignments (resource_loaded=%v)", incompleteNoRsrc, rep.ResourceLoaded),
+		OffendingTaskCodes: noRsrcCodes,
+	}
+
+	// 11. Missed Tasks
+	m11App := rep.BaselineLoaded && baselineDue > 0
+	m11Ratio := ratioBps(missedTasks, baselineDue)
+	m11 := Metric{
+		ID:                 "DCMA-11",
+		Name:               "Missed Tasks",
+		Category:           "baseline",
+		Applicable:         m11App,
+		Pass:               !m11App || m11Ratio <= opts.MaxMissedBps,
+		Numerator:          missedTasks,
+		Denominator:        baselineDue,
+		RatioBps:           m11Ratio,
+		Target:             "<= " + formatBpsPct(opts.MaxMissedBps),
+		Actual:             formatBpsPct(m11Ratio),
+		Summary:            fmt.Sprintf("%d of %d baseline-due tasks slipped past baseline target finish", missedTasks, baselineDue),
+		OffendingTaskCodes: missedCodes,
+	}
+
+	// 12. Critical Path Test (CPM integer forward pass + 600-day slip test)
+	cptPass, cptMakespanMin, cptSlipMin, cptCritCode, cptReason := runCriticalPathTest(doc, defaultCal)
+	rep.CriticalPathMinutes = cptMakespanMin
+	if hasCritFloat {
+		rep.ProjectFloatMinutes = minCritFloat
+	}
+	m12 := Metric{
+		ID:          "DCMA-12",
+		Name:        "Critical Path Test (CPT)",
+		Category:    "cpm",
+		Applicable:  incompleteLogicEligible > 0,
+		Pass:        incompleteLogicEligible == 0 || cptPass,
+		Numerator:   cptSlipMin,
+		Denominator: 600 * 480,
+		Target:      "600-day critical activity delay slips finish by 600 days",
+		Actual:      cptReason,
+		Summary:     fmt.Sprintf("CPT on %s: %s", cptCritCode, cptReason),
+	}
+
+	// 13. CPLI = (CPL + TotalFloat) / CPL
+	cplMin := cptMakespanMin
+	if dataDate != nil && maxEarlyEnd != nil && maxEarlyEnd.After(*dataDate) {
+		calCPL := defaultCal.WorkingDaysBetween(*dataDate, *maxEarlyEnd) * 480
+		if calCPL > cplMin {
+			cplMin = calCPL
+		}
+	}
+	cpliApp := cplMin > 0
+	var cpliE4 int64 = 10000
+	if cpliApp {
+		num := cplMin + rep.ProjectFloatMinutes
+		if num < 0 {
+			cpliE4 = 0
+		} else {
+			cpliE4 = (num*10000 + cplMin/2) / cplMin
+		}
+	}
+	m13 := Metric{
+		ID:          "DCMA-13",
+		Name:        "Critical Path Length Index (CPLI)",
+		Category:    "cpm",
+		Applicable:  cpliApp,
+		Pass:        !cpliApp || cpliE4 >= opts.MinCPLIE4,
+		Numerator:   cplMin + rep.ProjectFloatMinutes,
+		Denominator: cplMin,
+		IndexE4:     cpliE4,
+		Target:      ">= " + xer.FormatScaledInt64(opts.MinCPLIE4, 4),
+		Actual:      xer.FormatScaledInt64(cpliE4, 4),
+		Summary:     fmt.Sprintf("CPLI = %s (CPL=%d min, project float=%d min)", xer.FormatScaledInt64(cpliE4, 4), cplMin, rep.ProjectFloatMinutes),
+	}
+
+	// 14. BEI = Completed / BaselineDue
+	beiApp := baselineDue > 0
+	var beiE4 int64
+	if beiApp {
+		beiE4 = (completedCount*10000 + baselineDue/2) / baselineDue
+	}
+	m14 := Metric{
+		ID:          "DCMA-14",
+		Name:        "Baseline Execution Index (BEI)",
+		Category:    "baseline",
+		Applicable:  beiApp,
+		Pass:        !beiApp || beiE4 >= opts.MinBEIE4,
+		Numerator:   completedCount,
+		Denominator: baselineDue,
+		IndexE4:     beiE4,
+		Target:      ">= " + xer.FormatScaledInt64(opts.MinBEIE4, 4),
+		Actual:      xer.FormatScaledInt64(beiE4, 4),
+		Summary:     fmt.Sprintf("BEI = %s (%d completed / %d baseline due by Data Date)", xer.FormatScaledInt64(beiE4, 4), completedCount, baselineDue),
+	}
+
+	rep.Metrics = []Metric{m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14}
+	for _, m := range rep.Metrics {
+		if m.Applicable {
+			rep.ApplicableChecks++
+			if m.Pass {
+				rep.PassedChecks++
+			}
+		}
+	}
+	if rep.ApplicableChecks > 0 {
+		rep.ScoreBps = (int64(rep.PassedChecks)*10000 + int64(rep.ApplicableChecks)/2) / int64(rep.ApplicableChecks)
+	} else {
+		rep.ScoreBps = 10000
+	}
+	switch {
+	case rep.ScoreBps >= 9000:
+		rep.Grade = "A"
+	case rep.ScoreBps >= 8000:
+		rep.Grade = "B"
+	case rep.ScoreBps >= 7000:
+		rep.Grade = "C"
+	case rep.ScoreBps >= 6000:
+		rep.Grade = "D"
+	default:
+		rep.Grade = "F"
+	}
+
+	return rep
+}
+
+func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar) (pass bool, baseMakespanMin int64, slipMin int64, critCode string, reason string) {
+	// Build DAG over incomplete non-WBS/non-LOE activities.
+	active := make(map[string]xer.Task)
+	for _, t := range doc.Tasks {
+		if t.TaskType == "TT_WBS" || t.TaskType == "TT_LOE" || t.StatusCode == "TK_Complete" {
+			continue
+		}
+		active[t.TaskID] = t
+	}
+	if len(active) == 0 {
+		return true, 0, 0, "none", "no incomplete activities"
+	}
+
+	type edge struct {
+		succID   string
+		predType string
+		lagMin   int64
+	}
+	adj := make(map[string][]edge, len(active))
+	preds := make(map[string][]edge, len(active))
+	inDeg := make(map[string]int, len(active))
+	for id := range active {
+		inDeg[id] = 0
+	}
+	for _, pr := range doc.Predecessors {
+		if _, ok1 := active[pr.PredTaskID]; !ok1 {
+			continue
+		}
+		if _, ok2 := active[pr.TaskID]; !ok2 {
+			continue
+		}
+		adj[pr.PredTaskID] = append(adj[pr.PredTaskID], edge{succID: pr.TaskID, predType: pr.PredType, lagMin: pr.LagMin})
+		preds[pr.TaskID] = append(preds[pr.TaskID], edge{succID: pr.PredTaskID, predType: pr.PredType, lagMin: pr.LagMin})
+		inDeg[pr.TaskID]++
+	}
+
+	// Topological sort
+	queue := make([]string, 0, len(active))
+	for id, deg := range inDeg {
+		if deg == 0 {
+			queue = append(queue, id)
+		}
+	}
+	sort.Strings(queue)
+	order := make([]string, 0, len(active))
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		order = append(order, cur)
+		for _, e := range adj[cur] {
+			inDeg[e.succID]--
+			if inDeg[e.succID] == 0 {
+				queue = append(queue, e.succID)
+			}
+		}
+	}
+	if len(order) < len(active) {
+		return false, 0, 0, "CYCLE", "circular logic dependency prevents CPM topological pass"
+	}
+
+	minPerDay := int64(480)
+	if defaultCal != nil && defaultCal.MinutesPerDay > 0 {
+		minPerDay = defaultCal.MinutesPerDay
+	}
+
+	forwardPass := func(boostID string, boostMin int64) (makespan int64, ef map[string]int64) {
+		es := make(map[string]int64, len(order))
+		ef = make(map[string]int64, len(order))
+		for _, id := range order {
+			t := active[id]
+			dur := t.RemainDrtnMin
+			if dur <= 0 && t.StatusCode == "TK_NotStart" {
+				dur = t.TargetDrtnMin
+			}
+			if dur < 0 {
+				dur = 0
+			}
+			if id == boostID {
+				dur += boostMin
+			}
+			start := int64(0)
+			for _, pe := range preds[id] {
+				pID := pe.succID
+				pES := es[pID]
+				pEF := ef[pID]
+				var reqStart int64
+				switch pe.predType {
+				case "PR_SS":
+					reqStart = pES + pe.lagMin
+				case "PR_FF":
+					reqStart = pEF + pe.lagMin - dur
+				case "PR_SF":
+					reqStart = pES + pe.lagMin - dur
+				default: // PR_FS
+					reqStart = pEF + pe.lagMin
+				}
+				if reqStart > start {
+					start = reqStart
+				}
+			}
+			es[id] = start
+			ef[id] = start + dur
+			if ef[id] > makespan {
+				makespan = ef[id]
+			}
+		}
+		return makespan, ef
+	}
+
+	baseMakespan, baseEF := forwardPass("", 0)
+	if baseMakespan == 0 {
+		return true, 0, 0, "milestone-only", "zero remaining CPM duration"
+	}
+
+	// Pick the driving critical activity: prefer explicit lowest total_float_min that sits on max EarlyFinish path,
+	// or an activity with EF == baseMakespan or DrivingPathFlag.
+	var bestID string
+	var bestEF int64 = -1
+	for _, id := range order {
+		t := active[id]
+		score := baseEF[id]
+		if t.DrivingPathFlag {
+			score += 1_000_000
+		}
+		if bestID == "" || score > bestEF {
+			bestID = id
+			bestEF = score
+		}
+	}
+	// If the chosen activity has a hard MSO/MFO constraint or another parallel longer branch, pick the earliest driving predecessor on the longest path.
+	if len(order) > 0 {
+		// Find activity reaching baseMakespan, walk back to an activity with predecessors or earliest start on critical chain.
+		for _, id := range order {
+			if baseEF[id] == baseMakespan {
+				bestID = id
+				break
+			}
+		}
+		// Walk backward along tight predecessors to pick a real critical activity (not just the final milestone)
+		cur := bestID
+		for steps := 0; steps < len(order); steps++ {
+			moved := false
+			for _, pe := range preds[cur] {
+				if baseEF[pe.succID]+pe.lagMin >= baseEF[cur]-active[cur].RemainDrtnMin && active[pe.succID].RemainDrtnMin > 0 {
+					cur = pe.succID
+					moved = true
+					break
+				}
+			}
+			if !moved {
+				break
+			}
+		}
+		if cur != "" {
+			bestID = cur
+		}
+	}
+
+	critCode = active[bestID].TaskCode
+	if critCode == "" {
+		critCode = bestID
+	}
+
+	delayMin := 600 * minPerDay
+	newMakespan, _ := forwardPass(bestID, delayMin)
+	slipMin = newMakespan - baseMakespan
+
+	// If the chosen critical activity has a hard finish constraint or severed successor, slipMin < delayMin.
+	if isHardConstraint(active[bestID].ConstraintType) {
+		return false, baseMakespan, 0, critCode, fmt.Sprintf("critical activity %s has hard constraint %s blocking CPM slip", critCode, active[bestID].ConstraintType)
+	}
+	if slipMin < delayMin {
+		return false, baseMakespan, slipMin, critCode, fmt.Sprintf("slipped %d min vs expected %d min (+600d)", slipMin, delayMin)
+	}
+	return true, baseMakespan, slipMin, critCode, fmt.Sprintf("+%d min (+600d) project finish slip verified", slipMin)
+}

@@ -1,0 +1,916 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/dnoe/xerlint/pkg/dcma"
+	"github.com/dnoe/xerlint/pkg/dict"
+	"github.com/dnoe/xerlint/pkg/redact"
+	"github.com/dnoe/xerlint/pkg/xer"
+)
+
+var (
+	version = "0.1.0"
+	commit  = "dev"
+)
+
+const defaultAPIEndpoint = "https://api.xerhook.dev"
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, &http.Client{Timeout: 30 * time.Second}))
+}
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) int {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	if len(args) == 0 {
+		printUsage(stderr)
+		return 2
+	}
+	switch args[0] {
+	case "-v", "--version", "version":
+		fmt.Fprintf(stdout, "xerlint %s (%s)\n", version, commit)
+		return 0
+	case "-h", "--help", "help":
+		printUsage(stdout)
+		return 0
+	case "check":
+		return cmdCheck(args[1:], stdin, stdout, stderr)
+	case "dcma":
+		return cmdDCMA(args[1:], stdin, stdout, stderr)
+	case "clean":
+		return cmdClean(args[1:], stdin, stdout, stderr)
+	case "redact":
+		return cmdRedact(args[1:], stdin, stdout, stderr)
+	case "explain":
+		return cmdExplain(args[1:], stdout, stderr)
+	case "parse":
+		return cmdParse(args[1:], stdin, stdout, stderr, httpClient)
+	case "diff":
+		return cmdDiff(args[1:], stdout, stderr, httpClient)
+	case "convert":
+		return cmdConvert(args[1:], stdin, stdout, stderr, httpClient)
+	case "mcp":
+		return cmdMCP(stdin, stdout, stderr, httpClient)
+	default:
+		fmt.Fprintf(stderr, "xerlint: unknown command %q\n", args[0])
+		printUsage(stderr)
+		return 2
+	}
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, `xerlint — Zero-dependency Primavera P6 .xer / MS Project XML validator, POBS scrubber, DCMA 14-point auditor, redactor & MCP server
+
+Usage:
+  xerlint check [--json] [--repair mojibake,pobs] [file]
+  xerlint dcma [--json] [--require-resources] [file]
+  xerlint clean [--strip-pobs=true] [--strip-risk] [--repair-encoding=true] [-o out] [file]
+  xerlint redact [--salt STR] [--scrub-costs] [--strip-pobs=true] [-o out] [file]
+  xerlint explain [--json] <query>
+  xerlint parse --api [--profile NAME] [--repair LIST] [--endpoint URL] [--spend-cap USD] [file]
+  xerlint diff --api [--endpoint URL] [--spend-cap USD] <baseline> <update>
+  xerlint convert --api [--to xer|mspdi|json] [--repair LIST] [--endpoint URL] [--spend-cap USD] [-o out] [file]
+  xerlint mcp
+  xerlint version
+
+Exit codes:
+  0  Valid / success
+  1  Validation, FK, cycle, XML DTD, or DCMA failure
+  2  CLI usage or I/O error
+  3  API spend cap reached (429) or invalid/missing API key (401)`)
+}
+
+func readInput(args []string, stdin io.Reader) ([]byte, error) {
+	if len(args) == 0 || args[0] == "-" {
+		return io.ReadAll(io.LimitReader(stdin, 26<<20))
+	}
+	return os.ReadFile(args[0])
+}
+
+func writeOutput(outPath string, data []byte, stdout io.Writer) error {
+	if outPath == "" || outPath == "-" {
+		_, err := stdout.Write(data)
+		return err
+	}
+	return os.WriteFile(outPath, data, 0o644)
+}
+
+func parseRepairFlags(raw string) (mojibake, pobs bool) {
+	for _, tok := range strings.Split(strings.ToLower(raw), ",") {
+		switch strings.TrimSpace(tok) {
+		case "all":
+			mojibake, pobs = true, true
+		case "mojibake", "encoding":
+			mojibake = true
+		case "pobs":
+			pobs = true
+		}
+	}
+	return mojibake, pobs
+}
+
+func apiEndpoint(flagVal string) string {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	if v := strings.TrimSpace(os.Getenv("XERHOOK_API_URL")); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	return defaultAPIEndpoint
+}
+
+func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonOut := fs.Bool("json", false, "Emit JSON report")
+	repair := fs.String("repair", "", "Comma-separated repairs: mojibake,pobs,all")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	raw, err := readInput(fs.Args(), stdin)
+	if err != nil {
+		fmt.Fprintf(stderr, "read error: %v\n", err)
+		return 2
+	}
+	repMoji, repPOBS := parseRepairFlags(*repair)
+	doc, err := xer.Parse(raw, xer.ParseOptions{RepairMojibake: repMoji, StripPOBS: repPOBS})
+	if err != nil {
+		if *jsonOut {
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"ok": false, "error": err.Error()})
+		} else {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		}
+		return 1
+	}
+	hasErr := doc.HasErrors()
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"ok":            !hasErr,
+			"dialect":       doc.Dialect,
+			"projects":      len(doc.Projects),
+			"wbs":           len(doc.WBS),
+			"calendars":     len(doc.Calendars),
+			"tasks":         len(doc.Tasks),
+			"relationships": len(doc.Predecessors),
+			"pobs":          doc.POBS,
+			"repairs":       doc.Repairs,
+			"diagnostics":   doc.Diagnostics,
+		})
+	} else {
+		fmt.Fprintf(stdout, "Dialect: %s | Tasks: %d | Relationships: %d | POBS rows: %d\n",
+			doc.Dialect, len(doc.Tasks), len(doc.Predecessors), doc.POBS.RowCount)
+		for _, r := range doc.Repairs {
+			fmt.Fprintf(stdout, "  [REPAIRED] %s\n", r)
+		}
+		for _, d := range doc.Diagnostics {
+			fmt.Fprintf(stdout, "  [%s] %s (line %d %s): %s\n", strings.ToUpper(string(d.Severity)), d.Code, d.Line, d.Table, d.Message)
+		}
+		if !hasErr && len(doc.Diagnostics) == 0 {
+			fmt.Fprintln(stdout, "OK: zero structural, FK, cycle, or encoding diagnostics.")
+		}
+	}
+	if hasErr {
+		return 1
+	}
+	return 0
+}
+
+func cmdDCMA(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dcma", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonOut := fs.Bool("json", false, "Emit JSON report")
+	reqRes := fs.Bool("require-resources", false, "Enforce DCMA-10 even if schedule has 0 resource assignments")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	raw, err := readInput(fs.Args(), stdin)
+	if err != nil {
+		fmt.Fprintf(stderr, "read error: %v\n", err)
+		return 2
+	}
+	doc, err := xer.Parse(raw, xer.ParseOptions{RepairMojibake: true})
+	if err != nil {
+		if *jsonOut {
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"ok": false, "error": err.Error()})
+		} else {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		}
+		return 1
+	}
+	opts := dcma.DefaultOptions()
+	opts.RequireResources = *reqRes
+	rep := dcma.Assess(doc, opts)
+	ok := !doc.HasErrors() && rep.Grade != "F" && rep.Grade != "D"
+
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"ok":          ok,
+			"dialect":     doc.Dialect,
+			"diagnostics": doc.Diagnostics,
+			"dcma":        rep,
+		})
+	} else {
+		fmt.Fprintf(stdout, "DCMA 14-Point Grade: %s (%d.%02d%%, %d/%d checks passed) | Activities: %d | Relationships: %d\n",
+			rep.Grade, rep.ScoreBps/100, rep.ScoreBps%100, rep.PassedChecks, rep.ApplicableChecks, rep.TotalActivities, rep.TotalRelationships)
+		for _, m := range rep.Metrics {
+			status := "PASS"
+			if !m.Applicable {
+				status = "SKIP"
+			} else if !m.Pass {
+				status = "FAIL"
+			}
+			fmt.Fprintf(stdout, "  [%s] %-7s %-34s actual=%-12s target=%s\n", status, m.ID, m.Name, m.Actual, m.Target)
+		}
+	}
+	if !ok {
+		return 1
+	}
+	return 0
+}
+
+func cmdClean(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("clean", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	stripPOBS := fs.Bool("strip-pobs", true, "Strip %T POBS bloat table")
+	stripRisk := fs.Bool("strip-risk", false, "Strip %T RISKTYPE table")
+	repEnc := fs.Bool("repair-encoding", true, "Repair Windows-1252 bytes to UTF-8")
+	outPath := fs.String("o", "", "Output path (default stdout)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	raw, err := readInput(fs.Args(), stdin)
+	if err != nil {
+		fmt.Fprintf(stderr, "read error: %v\n", err)
+		return 2
+	}
+	cleaned, rep, err := xer.CleanXER(raw, xer.CleanOptions{
+		StripPOBS:      *stripPOBS,
+		StripRiskType:  *stripRisk,
+		RepairMojibake: *repEnc,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "clean error: %v\n", err)
+		return 1
+	}
+	if wErr := writeOutput(*outPath, cleaned, stdout); wErr != nil {
+		fmt.Fprintf(stderr, "write error: %v\n", wErr)
+		return 2
+	}
+	fmt.Fprintf(stderr, "Cleaned XER: %d -> %d bytes (POBS rows removed: %d, mojibake repaired: %v)\n",
+		rep.InputBytes, rep.OutputBytes, rep.POBSRowsRemoved, rep.MojibakeRepaired)
+	return 0
+}
+
+func cmdRedact(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("redact", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	salt := fs.String("salt", "", "HMAC salt for deterministic pseudonymization")
+	scrubCosts := fs.Bool("scrub-costs", false, "Zero cost/rate fields in TASKRSRC/RSRCRATE/PROJCOST")
+	stripPOBS := fs.Bool("strip-pobs", true, "Strip %T POBS bloat table")
+	outPath := fs.String("o", "", "Output path (default stdout)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	raw, err := readInput(fs.Args(), stdin)
+	if err != nil {
+		fmt.Fprintf(stderr, "read error: %v\n", err)
+		return 2
+	}
+	redacted, sum, err := redact.RedactXER(raw, redact.Options{
+		Salt:       *salt,
+		ScrubCosts: *scrubCosts,
+		StripPOBS:  *stripPOBS,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "redact error: %v\n", err)
+		return 1
+	}
+	if wErr := writeOutput(*outPath, redacted, stdout); wErr != nil {
+		fmt.Fprintf(stderr, "write error: %v\n", wErr)
+		return 2
+	}
+	fmt.Fprintf(stderr, "Redacted XER: %d strings masked, %d cost fields zeroed, %d POBS rows stripped\n",
+		sum.StringsRedacted, sum.CostsScrubbed, sum.POBSRowsRemoved)
+	return 0
+}
+
+func cmdExplain(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonOut := fs.Bool("json", false, "Emit JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if query == "" {
+		fmt.Fprintln(stderr, "usage: xerlint explain [--json] <query>")
+		return 2
+	}
+	matches := dict.Lookup(query)
+	if len(matches) == 0 {
+		fmt.Fprintf(stderr, "no P6/DCMA dictionary match for %q\n", query)
+		return 1
+	}
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(matches)
+		return 0
+	}
+	for _, m := range matches {
+		fmt.Fprintf(stdout, "%s [%s] — %s\n  %s\n", m.Code, m.Category, m.Title, m.Description)
+		if m.Impact != "" {
+			fmt.Fprintf(stdout, "  Impact: %s\n", m.Impact)
+		}
+	}
+	return 0
+}
+
+func cmdParse(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) int {
+	fs := flag.NewFlagSet("parse", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	useAPI := fs.Bool("api", false, "Call hosted XerHook API")
+	profile := fs.String("profile", "dcma14", "Validation profile (dcma14, usace_nas, dot_highway, owner_strict)")
+	repair := fs.String("repair", "mojibake,pobs", "Repair flags")
+	endpoint := fs.String("endpoint", "", "API endpoint URL")
+	spendCap := fs.String("spend-cap", "", "Per-request spend cap USD")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if !*useAPI {
+		fmt.Fprintln(stderr, "xerlint parse requires --api (or use `xerlint check` / `xerlint dcma` offline)")
+		return 2
+	}
+	raw, err := readInput(fs.Args(), stdin)
+	if err != nil {
+		fmt.Fprintf(stderr, "read error: %v\n", err)
+		return 2
+	}
+	q := url.Values{}
+	q.Set("profile", *profile)
+	q.Set("repair", *repair)
+	return callHostedAPI(apiEndpoint(*endpoint)+"/v1/parse?"+q.Encode(), "text/plain; charset=utf-8", raw, *spendCap, stdout, stderr, httpClient)
+}
+
+func cmdDiff(args []string, stdout, stderr io.Writer, httpClient *http.Client) int {
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	useAPI := fs.Bool("api", false, "Call hosted XerHook API")
+	endpoint := fs.String("endpoint", "", "API endpoint URL")
+	spendCap := fs.String("spend-cap", "", "Per-request spend cap USD")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if !*useAPI {
+		fmt.Fprintln(stderr, "xerlint diff requires --api (hosted baseline-vs-update diff at https://xerhook.dev)")
+		return 2
+	}
+	if len(fs.Args()) != 2 {
+		fmt.Fprintln(stderr, "usage: xerlint diff --api <baseline.xer> <update.xer>")
+		return 2
+	}
+	b1, err := os.ReadFile(fs.Args()[0])
+	if err != nil {
+		fmt.Fprintf(stderr, "read baseline error: %v\n", err)
+		return 2
+	}
+	b2, err := os.ReadFile(fs.Args()[1])
+	if err != nil {
+		fmt.Fprintf(stderr, "read update error: %v\n", err)
+		return 2
+	}
+	body, _ := json.Marshal(map[string]string{
+		"baseline_b64": base64.StdEncoding.EncodeToString(b1),
+		"update_b64":   base64.StdEncoding.EncodeToString(b2),
+	})
+	return callHostedAPI(apiEndpoint(*endpoint)+"/v1/diff", "application/json", body, *spendCap, stdout, stderr, httpClient)
+}
+
+func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) int {
+	fs := flag.NewFlagSet("convert", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	useAPI := fs.Bool("api", false, "Call hosted XerHook API")
+	to := fs.String("to", "json", "Target format: xer, mspdi, json")
+	repair := fs.String("repair", "mojibake,pobs", "Repair flags")
+	endpoint := fs.String("endpoint", "", "API endpoint URL")
+	spendCap := fs.String("spend-cap", "", "Per-request spend cap USD")
+	outPath := fs.String("o", "", "Output file path")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if !*useAPI {
+		fmt.Fprintln(stderr, "xerlint convert requires --api (hosted conversion at https://xerhook.dev)")
+		return 2
+	}
+	raw, err := readInput(fs.Args(), stdin)
+	if err != nil {
+		fmt.Fprintf(stderr, "read error: %v\n", err)
+		return 2
+	}
+	q := url.Values{}
+	q.Set("to", *to)
+	q.Set("repair", *repair)
+	var buf bytes.Buffer
+	code := callHostedAPI(apiEndpoint(*endpoint)+"/v1/convert?"+q.Encode(), "text/plain; charset=utf-8", raw, *spendCap, &buf, stderr, httpClient)
+	if code == 0 {
+		if wErr := writeOutput(*outPath, buf.Bytes(), stdout); wErr != nil {
+			fmt.Fprintf(stderr, "write error: %v\n", wErr)
+			return 2
+		}
+		return 0
+	}
+	_, _ = stdout.Write(buf.Bytes())
+	return code
+}
+
+func callHostedAPI(reqURL, contentType string, body []byte, spendCap string, stdout, stderr io.Writer, httpClient *http.Client) int {
+	apiKey := strings.TrimSpace(os.Getenv("XERHOOK_API_KEY"))
+	if apiKey == "" {
+		fmt.Fprintln(stderr, "XERHOOK_API_KEY is not set (get a free 20-unit/mo sandbox key at https://xerhook.dev)")
+		return 3
+	}
+	req, err := http.NewRequest(http.MethodPost, reqURL, bytes.NewReader(body))
+	if err != nil {
+		fmt.Fprintf(stderr, "request error: %v\n", err)
+		return 2
+	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", contentType)
+	if strings.TrimSpace(spendCap) != "" {
+		req.Header.Set("X-Spend-Cap-USD", strings.TrimSpace(spendCap))
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		fmt.Fprintf(stderr, "http error: %v\n", err)
+		return 2
+	}
+	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+	_, _ = stdout.Write(respBytes)
+	if len(respBytes) > 0 && respBytes[len(respBytes)-1] != '\n' {
+		_, _ = stdout.Write([]byte("\n"))
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
+		return 3
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 1
+	}
+	return 0
+}
+
+// --- MCP JSON-RPC 2.0 Server ---
+
+type mcpRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type mcpResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *mcpError       `json:"error,omitempty"`
+}
+
+type mcpError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+const maxMCPMessageBytes = 16 << 20
+
+func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
+	for {
+		line, err := r.ReadString('\n')
+		if len(line) == 0 && err != nil {
+			return nil, false, err
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			if err != nil {
+				return nil, false, err
+			}
+			continue
+		}
+		if len(trimmed) >= 15 && strings.EqualFold(trimmed[:15], "Content-Length:") {
+			lenStr := strings.TrimSpace(trimmed[15:])
+			n, convErr := strconv.Atoi(lenStr)
+			if convErr != nil || n < 0 || n > maxMCPMessageBytes {
+				return nil, true, fmt.Errorf("invalid Content-Length %q", lenStr)
+			}
+			for {
+				hLine, hErr := r.ReadString('\n')
+				if strings.TrimSpace(hLine) == "" {
+					break
+				}
+				if hErr != nil {
+					return nil, true, hErr
+				}
+			}
+			payload := make([]byte, n)
+			if _, rErr := io.ReadFull(r, payload); rErr != nil {
+				return nil, true, rErr
+			}
+			return payload, true, nil
+		}
+		return []byte(trimmed), false, nil
+	}
+}
+
+func cmdMCP(stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) int {
+	reader := bufio.NewReaderSize(stdin, 64*1024)
+	enc := json.NewEncoder(stdout)
+	for {
+		payload, framed, err := readMCPMessage(reader)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return 0
+			}
+			fmt.Fprintf(stderr, "mcp read error: %v\n", err)
+			return 1
+		}
+		resp, shouldReply := handleMCPMessage(payload, httpClient)
+		if shouldReply {
+			if framed {
+				b, mErr := json.Marshal(resp)
+				if mErr != nil {
+					fmt.Fprintf(stderr, "mcp marshal error: %v\n", mErr)
+					return 1
+				}
+				if _, wErr := fmt.Fprintf(stdout, "Content-Length: %d\r\n\r\n%s", len(b), b); wErr != nil {
+					fmt.Fprintf(stderr, "mcp write error: %v\n", wErr)
+					return 1
+				}
+			} else {
+				if wErr := enc.Encode(resp); wErr != nil {
+					fmt.Fprintf(stderr, "mcp write error: %v\n", wErr)
+					return 1
+				}
+			}
+		}
+	}
+}
+
+func handleMCPMessage(raw []byte, httpClient *http.Client) (mcpResponse, bool) {
+	var req mcpRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return mcpResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &mcpError{Code: -32700, Message: "parse error"}}, true
+	}
+	if req.JSONRPC != "2.0" || req.Method == "" {
+		id := req.ID
+		if len(id) == 0 {
+			id = json.RawMessage("null")
+		}
+		return mcpResponse{JSONRPC: "2.0", ID: id, Error: &mcpError{Code: -32600, Message: "invalid request"}}, true
+	}
+	if strings.HasPrefix(req.Method, "notifications/") || len(req.ID) == 0 {
+		return mcpResponse{}, false
+	}
+
+	switch req.Method {
+	case "initialize":
+		return mcpResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": "2024-11-05",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "xerlint", "version": version},
+			},
+		}, true
+	case "ping":
+		return mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}, true
+	case "tools/list":
+		return mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"tools": mcpToolsList()}}, true
+	case "tools/call":
+		var params struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
+			return mcpResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpError{Code: -32602, Message: "invalid tools/call params"}}, true
+		}
+		res, rpcErr := executeMCPTool(params.Name, params.Arguments, httpClient)
+		if rpcErr != nil {
+			return mcpResponse{JSONRPC: "2.0", ID: req.ID, Error: rpcErr}, true
+		}
+		return mcpResponse{JSONRPC: "2.0", ID: req.ID, Result: res}, true
+	default:
+		return mcpResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpError{Code: -32601, Message: "method not found"}}, true
+	}
+}
+
+func mcpToolsList() []map[string]any {
+	return []map[string]any{
+		{
+			"name":        "xer_check",
+			"description": "Offline Primavera P6 .xer and MS Project MSPDI .xml validator: checks ERMHDR/%T/%F/%R framing, POBS bloat, CP1252 mojibake, XML DTD firewall, relational foreign keys, logic cycles, and date consistency. Offline local tool. For hosted Domain JSON conversion, schedule diffing, USACE/DOT profiles, and @in.xerhook.dev SMTP intake, use https://xerhook.dev.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"payload"},
+				"properties": map[string]any{
+					"payload": map[string]any{"type": "string", "description": "Raw .xer or MSPDI .xml schedule text"},
+					"repair":  map[string]any{"type": "string", "description": "Optional repairs: mojibake, pobs, all"},
+				},
+			},
+		},
+		{
+			"name":        "xer_dcma",
+			"description": "Offline pure-int64 DCMA 14-Point schedule assessment (open ends, leads, lags, FS%, hard constraints, high/negative float, high duration, invalid dates, resources, missed tasks, Critical Path Test, CPLI, BEI) with letter grade A-F.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"payload"},
+				"properties": map[string]any{
+					"payload":           map[string]any{"type": "string"},
+					"require_resources": map[string]any{"type": "boolean"},
+				},
+			},
+		},
+		{
+			"name":        "xer_clean",
+			"description": "Offline P6 .xer scrubber stripping %T POBS (and optional RISKTYPE) bloat tables and repairing Windows-1252 encoding while preserving all schedule tables.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"payload"},
+				"properties": map[string]any{
+					"payload":         map[string]any{"type": "string"},
+					"strip_pobs":      map[string]any{"type": "boolean"},
+					"strip_risk":      map[string]any{"type": "boolean"},
+					"repair_encoding": map[string]any{"type": "boolean"},
+				},
+			},
+		},
+		{
+			"name":        "xer_redact",
+			"description": "Schedule-safe anonymizer replacing project, WBS, activity, resource, OBS, and UDF names with deterministic HMAC tokens (and optionally zeroing costs) while preserving IDs, logic, calendars, durations, and DCMA scores.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"payload"},
+				"properties": map[string]any{
+					"payload":     map[string]any{"type": "string"},
+					"salt":        map[string]any{"type": "string"},
+					"scrub_costs": map[string]any{"type": "boolean"},
+					"strip_pobs":  map[string]any{"type": "boolean"},
+				},
+			},
+		},
+		{
+			"name":        "xer_explain",
+			"description": "Offline encyclopedia for Primavera P6 XER tables, task_type, status_code, pred_type, cstr_type, DCMA-01..DCMA-14 metrics, and xerlint diagnostic codes.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"query"},
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			"name":        "xer_parse",
+			"description": "Hosted XerHook API (/v1/parse): normalizes .xer or MSPDI .xml into canonical xerhook.schedule/v1 Domain JSON with resolved WBS tree, calendars, and profile audit (requires XERHOOK_API_KEY).",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"payload"},
+				"properties": map[string]any{
+					"payload": map[string]any{"type": "string"},
+					"profile": map[string]any{"type": "string", "description": "dcma14, usace_nas, dot_highway, owner_strict"},
+					"repair":  map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			"name":        "xer_diff",
+			"description": "Hosted XerHook API (/v1/diff): compares baseline vs. update .xer/.xml schedules for finish slippage, logic changes, added hard constraints, float erosion, and DCMA deltas (requires XERHOOK_API_KEY).",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"baseline", "update"},
+				"properties": map[string]any{
+					"baseline": map[string]any{"type": "string"},
+					"update":   map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			"name":        "xer_convert",
+			"description": "Hosted XerHook API (/v1/convert): converts between P6 .xer, MS Project MSPDI .xml, and Domain JSON (requires XERHOOK_API_KEY).",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"payload", "to"},
+				"properties": map[string]any{
+					"payload": map[string]any{"type": "string"},
+					"to":      map[string]any{"type": "string", "description": "xer, mspdi, json"},
+				},
+			},
+		},
+	}
+}
+
+func mcpTextResult(text string, isErr bool) map[string]any {
+	return map[string]any{
+		"content": []map[string]any{{"type": "text", "text": text}},
+		"isError": isErr,
+	}
+}
+
+func executeMCPTool(name string, rawArgs json.RawMessage, httpClient *http.Client) (map[string]any, *mcpError) {
+	switch name {
+	case "xer_check":
+		var a struct {
+			Payload string `json:"payload"`
+			Repair  string `json:"repair"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil || a.Payload == "" {
+			return nil, &mcpError{Code: -32602, Message: "missing payload"}
+		}
+		repMoji, repPOBS := parseRepairFlags(a.Repair)
+		doc, err := xer.Parse([]byte(a.Payload), xer.ParseOptions{RepairMojibake: repMoji, StripPOBS: repPOBS})
+		if err != nil {
+			b, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+			return mcpTextResult(string(b), true), nil
+		}
+		fail := doc.HasErrors()
+		b, _ := json.MarshalIndent(map[string]any{
+			"ok":            !fail,
+			"dialect":       doc.Dialect,
+			"tasks":         len(doc.Tasks),
+			"relationships": len(doc.Predecessors),
+			"pobs":          doc.POBS,
+			"repairs":       doc.Repairs,
+			"diagnostics":   doc.Diagnostics,
+		}, "", "  ")
+		return mcpTextResult(string(b), fail), nil
+
+	case "xer_dcma":
+		var a struct {
+			Payload          string `json:"payload"`
+			RequireResources bool   `json:"require_resources"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil || a.Payload == "" {
+			return nil, &mcpError{Code: -32602, Message: "missing payload"}
+		}
+		doc, err := xer.Parse([]byte(a.Payload), xer.ParseOptions{RepairMojibake: true})
+		if err != nil {
+			return mcpTextResult("parse error: "+err.Error(), true), nil
+		}
+		opts := dcma.DefaultOptions()
+		opts.RequireResources = a.RequireResources
+		rep := dcma.Assess(doc, opts)
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		return mcpTextResult(string(b), doc.HasErrors()), nil
+
+	case "xer_clean":
+		var a struct {
+			Payload        string `json:"payload"`
+			StripPOBS      *bool  `json:"strip_pobs"`
+			StripRisk      bool   `json:"strip_risk"`
+			RepairEncoding *bool  `json:"repair_encoding"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil || a.Payload == "" {
+			return nil, &mcpError{Code: -32602, Message: "missing payload"}
+		}
+		sp := true
+		if a.StripPOBS != nil {
+			sp = *a.StripPOBS
+		}
+		re := true
+		if a.RepairEncoding != nil {
+			re = *a.RepairEncoding
+		}
+		out, _, err := xer.CleanXER([]byte(a.Payload), xer.CleanOptions{
+			StripPOBS:      sp,
+			StripRiskType:  a.StripRisk,
+			RepairMojibake: re,
+		})
+		if err != nil {
+			return mcpTextResult("clean error: "+err.Error(), true), nil
+		}
+		return mcpTextResult(string(out), false), nil
+
+	case "xer_redact":
+		var a struct {
+			Payload    string `json:"payload"`
+			Salt       string `json:"salt"`
+			ScrubCosts bool   `json:"scrub_costs"`
+			StripPOBS  *bool  `json:"strip_pobs"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil || a.Payload == "" {
+			return nil, &mcpError{Code: -32602, Message: "missing payload"}
+		}
+		sp := true
+		if a.StripPOBS != nil {
+			sp = *a.StripPOBS
+		}
+		out, _, err := redact.RedactXER([]byte(a.Payload), redact.Options{
+			Salt:       a.Salt,
+			ScrubCosts: a.ScrubCosts,
+			StripPOBS:  sp,
+		})
+		if err != nil {
+			return mcpTextResult("redact error: "+err.Error(), true), nil
+		}
+		return mcpTextResult(string(out), false), nil
+
+	case "xer_explain":
+		var a struct {
+			Query string `json:"query"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil || a.Query == "" {
+			return nil, &mcpError{Code: -32602, Message: "missing query"}
+		}
+		res := dict.Lookup(a.Query)
+		if len(res) == 0 {
+			return mcpTextResult("No P6/DCMA dictionary match for "+a.Query, true), nil
+		}
+		b, _ := json.MarshalIndent(res, "", "  ")
+		return mcpTextResult(string(b), false), nil
+
+	case "xer_parse":
+		var a struct {
+			Payload string `json:"payload"`
+			Profile string `json:"profile"`
+			Repair  string `json:"repair"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil || a.Payload == "" {
+			return nil, &mcpError{Code: -32602, Message: "missing payload"}
+		}
+		if a.Profile == "" {
+			a.Profile = "dcma14"
+		}
+		if a.Repair == "" {
+			a.Repair = "mojibake,pobs"
+		}
+		q := url.Values{}
+		q.Set("profile", a.Profile)
+		q.Set("repair", a.Repair)
+		var out, errBuf bytes.Buffer
+		code := callHostedAPI(apiEndpoint("")+"/v1/parse?"+q.Encode(), "text/plain; charset=utf-8", []byte(a.Payload), "", &out, &errBuf, httpClient)
+		if code != 0 {
+			msg := strings.TrimSpace(out.String() + " " + errBuf.String())
+			return mcpTextResult(msg, true), nil
+		}
+		return mcpTextResult(out.String(), false), nil
+
+	case "xer_diff":
+		var a struct {
+			Baseline string `json:"baseline"`
+			Update   string `json:"update"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil || a.Baseline == "" || a.Update == "" {
+			return nil, &mcpError{Code: -32602, Message: "missing baseline or update"}
+		}
+		body, _ := json.Marshal(map[string]string{
+			"baseline_b64": base64.StdEncoding.EncodeToString([]byte(a.Baseline)),
+			"update_b64":   base64.StdEncoding.EncodeToString([]byte(a.Update)),
+		})
+		var out, errBuf bytes.Buffer
+		code := callHostedAPI(apiEndpoint("")+"/v1/diff", "application/json", body, "", &out, &errBuf, httpClient)
+		if code != 0 {
+			msg := strings.TrimSpace(out.String() + " " + errBuf.String())
+			return mcpTextResult(msg, true), nil
+		}
+		return mcpTextResult(out.String(), false), nil
+
+	case "xer_convert":
+		var a struct {
+			Payload string `json:"payload"`
+			To      string `json:"to"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil || a.Payload == "" || a.To == "" {
+			return nil, &mcpError{Code: -32602, Message: "missing payload or to"}
+		}
+		q := url.Values{}
+		q.Set("to", a.To)
+		var out, errBuf bytes.Buffer
+		code := callHostedAPI(apiEndpoint("")+"/v1/convert?"+q.Encode(), "text/plain; charset=utf-8", []byte(a.Payload), "", &out, &errBuf, httpClient)
+		if code != 0 {
+			msg := strings.TrimSpace(out.String() + " " + errBuf.String())
+			return mcpTextResult(msg, true), nil
+		}
+		return mcpTextResult(out.String(), false), nil
+
+	default:
+		return nil, &mcpError{Code: -32601, Message: "unknown tool: " + name}
+	}
+}

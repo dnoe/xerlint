@@ -1,0 +1,287 @@
+package xer
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// ValidateDocument checks relational foreign keys, duplicate activity codes,
+// logic cycles (Kahn topological sort), and schedule date invariants.
+func ValidateDocument(doc *Document) {
+	if doc == nil {
+		return
+	}
+
+	projDataDate := map[string]*Project{}
+	for i := range doc.Projects {
+		p := &doc.Projects[i]
+		projDataDate[p.ProjID] = p
+	}
+
+	wbsSet := make(map[string]bool, len(doc.WBS))
+	for _, w := range doc.WBS {
+		if w.WBSID != "" {
+			wbsSet[w.WBSID] = true
+		}
+	}
+	for _, w := range doc.WBS {
+		if w.ParentWBSID != "" && !wbsSet[w.ParentWBSID] && !w.ProjNode {
+			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				Severity: SeverityWarning,
+				Code:     "WARN_ORPHAN_WBS_PARENT",
+				Table:    "PROJWBS",
+				RecordID: w.WBSID,
+				Field:    "parent_wbs_id",
+				Message:  fmt.Sprintf("WBS %q (%s) references missing parent_wbs_id %s", w.Name, w.WBSID, w.ParentWBSID),
+			})
+		}
+	}
+
+	calSet := make(map[string]bool, len(doc.Calendars))
+	for _, c := range doc.Calendars {
+		if c.ClndrID != "" {
+			calSet[c.ClndrID] = true
+		}
+	}
+
+	rsrcSet := make(map[string]bool, len(doc.Resources))
+	for _, r := range doc.Resources {
+		if r.RsrcID != "" {
+			rsrcSet[r.RsrcID] = true
+		}
+	}
+
+	taskByID := make(map[string]Task, len(doc.Tasks))
+	seenTaskCode := make(map[string]bool, len(doc.Tasks))
+
+	for _, t := range doc.Tasks {
+		if t.TaskID != "" {
+			taskByID[t.TaskID] = t
+		}
+		if t.TaskCode != "" {
+			key := t.ProjID + "\x00" + t.TaskCode
+			if seenTaskCode[key] {
+				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+					Severity: SeverityError,
+					Code:     "ERR_DUPLICATE_TASK_CODE",
+					Line:     t.Line,
+					Table:    "TASK",
+					RecordID: t.TaskID,
+					Field:    "task_code",
+					Message:  fmt.Sprintf("duplicate task_code %q within project %s", t.TaskCode, t.ProjID),
+				})
+			}
+			seenTaskCode[key] = true
+		}
+		if len(doc.WBS) > 0 && t.WBSID != "" && !wbsSet[t.WBSID] {
+			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_ORPHAN_WBS_FK",
+				Line:     t.Line,
+				Table:    "TASK",
+				RecordID: t.TaskID,
+				Field:    "wbs_id",
+				Message:  fmt.Sprintf("activity %s (%s) references non-existent wbs_id %s", t.TaskCode, t.TaskID, t.WBSID),
+			})
+		}
+		if len(doc.Calendars) > 0 && t.ClndrID != "" && !calSet[t.ClndrID] {
+			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_ORPHAN_CALENDAR_FK",
+				Line:     t.Line,
+				Table:    "TASK",
+				RecordID: t.TaskID,
+				Field:    "clndr_id",
+				Message:  fmt.Sprintf("activity %s (%s) references non-existent clndr_id %s", t.TaskCode, t.TaskID, t.ClndrID),
+			})
+		}
+
+		// Date ordering & Data Date checks
+		if t.EarlyStartTime != nil && t.EarlyEndTime != nil && t.EarlyEndTime.Before(*t.EarlyStartTime) {
+			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_INVERTED_EARLY_DATES",
+				Line:     t.Line,
+				Table:    "TASK",
+				RecordID: t.TaskID,
+				Field:    "early_end_date",
+				Message:  fmt.Sprintf("activity %s early_end_date (%s) precedes early_start_date (%s)", t.TaskCode, t.EarlyEnd, t.EarlyStart),
+			})
+		}
+		if t.TargetStartTime != nil && t.TargetEndTime != nil && t.TargetEndTime.Before(*t.TargetStartTime) {
+			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_INVERTED_TARGET_DATES",
+				Line:     t.Line,
+				Table:    "TASK",
+				RecordID: t.TaskID,
+				Field:    "target_end_date",
+				Message:  fmt.Sprintf("activity %s target_end_date (%s) precedes target_start_date (%s)", t.TaskCode, t.TargetEnd, t.TargetStart),
+			})
+		}
+		if t.ActualStartTime != nil && t.ActualEndTime != nil && t.ActualEndTime.Before(*t.ActualStartTime) {
+			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_INVERTED_ACTUAL_DATES",
+				Line:     t.Line,
+				Table:    "TASK",
+				RecordID: t.TaskID,
+				Field:    "act_end_date",
+				Message:  fmt.Sprintf("activity %s act_end_date (%s) precedes act_start_date (%s)", t.TaskCode, t.ActualEnd, t.ActualStart),
+			})
+		}
+
+		if p := projDataDate[t.ProjID]; p != nil && p.LastRecalcTime != nil {
+			dd := *p.LastRecalcTime
+			if t.ActualStartTime != nil && t.ActualStartTime.After(dd) {
+				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+					Severity: SeverityError,
+					Code:     "ERR_ACTUAL_AFTER_DATA_DATE",
+					Line:     t.Line,
+					Table:    "TASK",
+					RecordID: t.TaskID,
+					Field:    "act_start_date",
+					Message:  fmt.Sprintf("activity %s actual start (%s) is after project Data Date (%s)", t.TaskCode, t.ActualStart, p.LastRecalcDate),
+				})
+			}
+			if t.ActualEndTime != nil && t.ActualEndTime.After(dd) {
+				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+					Severity: SeverityError,
+					Code:     "ERR_ACTUAL_AFTER_DATA_DATE",
+					Line:     t.Line,
+					Table:    "TASK",
+					RecordID: t.TaskID,
+					Field:    "act_end_date",
+					Message:  fmt.Sprintf("activity %s actual finish (%s) is after project Data Date (%s)", t.TaskCode, t.ActualEnd, p.LastRecalcDate),
+				})
+			}
+			if t.StatusCode != "TK_Complete" && t.EarlyStartTime != nil && t.EarlyStartTime.Before(dd) {
+				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+					Severity: SeverityWarning,
+					Code:     "WARN_FORECAST_BEFORE_DATA_DATE",
+					Line:     t.Line,
+					Table:    "TASK",
+					RecordID: t.TaskID,
+					Field:    "early_start_date",
+					Message:  fmt.Sprintf("incomplete activity %s early_start_date (%s) precedes Data Date (%s); schedule needs F9 reschedule", t.TaskCode, t.EarlyStart, p.LastRecalcDate),
+				})
+			}
+		}
+	}
+
+	// Validate TASKPRED foreign keys and build graph for cycle detection.
+	adj := make(map[string][]string, len(doc.Tasks))
+	inDeg := make(map[string]int, len(doc.Tasks))
+	for _, t := range doc.Tasks {
+		inDeg[t.TaskID] = 0
+	}
+
+	for _, pr := range doc.Predecessors {
+		_, okSucc := taskByID[pr.TaskID]
+		_, okPred := taskByID[pr.PredTaskID]
+		if !okSucc {
+			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_ORPHAN_TASKPRED_FK",
+				Line:     pr.Line,
+				Table:    "TASKPRED",
+				RecordID: pr.TaskPredID,
+				Field:    "task_id",
+				Message:  fmt.Sprintf("relationship %s references missing successor task_id %s", pr.TaskPredID, pr.TaskID),
+			})
+		}
+		if !okPred {
+			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_ORPHAN_TASKPRED_FK",
+				Line:     pr.Line,
+				Table:    "TASKPRED",
+				RecordID: pr.TaskPredID,
+				Field:    "pred_task_id",
+				Message:  fmt.Sprintf("relationship %s references missing predecessor pred_task_id %s", pr.TaskPredID, pr.PredTaskID),
+			})
+		}
+		if okSucc && okPred {
+			if pr.TaskID == pr.PredTaskID {
+				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+					Severity: SeverityError,
+					Code:     "ERR_SELF_LOOP_LOGIC",
+					Line:     pr.Line,
+					Table:    "TASKPRED",
+					RecordID: pr.TaskPredID,
+					Message:  fmt.Sprintf("activity %s depends on itself", taskByID[pr.TaskID].TaskCode),
+				})
+			}
+			adj[pr.PredTaskID] = append(adj[pr.PredTaskID], pr.TaskID)
+			inDeg[pr.TaskID]++
+		}
+	}
+
+	// Validate TASKRSRC foreign keys.
+	for _, tr := range doc.TaskResources {
+		if _, ok := taskByID[tr.TaskID]; !ok {
+			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_ORPHAN_TASKRSRC_FK",
+				Table:    "TASKRSRC",
+				RecordID: tr.TaskRsrcID,
+				Field:    "task_id",
+				Message:  fmt.Sprintf("resource assignment %s references missing task_id %s", tr.TaskRsrcID, tr.TaskID),
+			})
+		}
+		if len(doc.Resources) > 0 && tr.RsrcID != "" && !rsrcSet[tr.RsrcID] {
+			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_ORPHAN_TASKRSRC_FK",
+				Table:    "TASKRSRC",
+				RecordID: tr.TaskRsrcID,
+				Field:    "rsrc_id",
+				Message:  fmt.Sprintf("resource assignment %s references missing rsrc_id %s", tr.TaskRsrcID, tr.RsrcID),
+			})
+		}
+	}
+
+	// Kahn's algorithm for logic cycle detection.
+	queue := make([]string, 0, len(inDeg))
+	for id, deg := range inDeg {
+		if deg == 0 {
+			queue = append(queue, id)
+		}
+	}
+	sort.Strings(queue)
+	visited := 0
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		visited++
+		for _, nxt := range adj[cur] {
+			inDeg[nxt]--
+			if inDeg[nxt] == 0 {
+				queue = append(queue, nxt)
+			}
+		}
+	}
+	if visited < len(inDeg) {
+		var cycleCodes []string
+		for id, deg := range inDeg {
+			if deg > 0 {
+				code := id
+				if t, ok := taskByID[id]; ok && t.TaskCode != "" {
+					code = t.TaskCode
+				}
+				cycleCodes = append(cycleCodes, code)
+			}
+		}
+		sort.Strings(cycleCodes)
+		if len(cycleCodes) > 15 {
+			cycleCodes = append(cycleCodes[:15], "...")
+		}
+		doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			Severity: SeverityError,
+			Code:     "ERR_LOGIC_CYCLE",
+			Table:    "TASKPRED",
+			Message:  fmt.Sprintf("circular dependency cycle detected involving %s", strings.Join(cycleCodes, ", ")),
+		})
+	}
+}

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Project xmlns="http://schemas.microsoft.com/project">
+  <Title>Substation Civil</Title>
+  <StartDate>2026-11-01T08:00:00</StartDate>
+  <StatusDate>2026-11-01T08:00:00</StatusDate>
+  <MinutesPerDay>480</MinutesPerDay>
+  <Tasks>
+    <Task><UID>0</UID><ID>0</ID><Name>Substation Civil</Name><Summary>1</Summary></Task>
+    <Task><UID>1</UID><ID>M100</ID><Name>Start</Name><Milestone>1</Milestone><Duration>PT0H0M0S</Duration><EarlyStart>2026-11-02T08:00:00</EarlyStart><EarlyFinish>2026-11-02T08:00:00</EarlyFinish><TotalSlack>0</TotalSlack></Task>
+    <Task><UID>2</UID><ID>A100</ID><Name>Grubbing</Name><Duration>PT40H0M0S</Duration><RemainingDuration>PT40H0M0S</RemainingDuration><EarlyStart>2026-11-02T08:00:00</EarlyStart><EarlyFinish>2026-11-06T17:00:00</EarlyFinish><TotalSlack>0</TotalSlack><PredecessorLink><PredecessorUID>1</PredecessorUID><Type>1</Type><LinkLag>0</LinkLag></PredecessorLink></Task>
+    <Task><UID>3</UID><ID>M200</ID><Name>Complete</Name><Milestone>1</Milestone><Duration>PT0H0M0S</Duration><EarlyStart>2026-11-06T17:00:00</EarlyStart><EarlyFinish>2026-11-06T17:00:00</EarlyFinish><TotalSlack>0</TotalSlack><PredecessorLink><PredecessorUID>2</PredecessorUID><Type>1</Type><LinkLag>0</LinkLag></PredecessorLink></Task>
+  </Tasks>
+</Project>
