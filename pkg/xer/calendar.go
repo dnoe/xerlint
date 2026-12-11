@@ -65,7 +65,11 @@ func ParseCalendarData(raw string, dayHoursE4 int64) (weekMin [7]int64, workdays
 
 	// Parse Exceptions section: "(0||<idx>(d|<serial>)(...))"
 	if excIdx := strings.Index(raw, "Exceptions"); excIdx >= 0 {
-		excSec := extractParenBlock(raw[excIdx-4:])
+		start := excIdx - 4
+		if start < 0 {
+			start = 0
+		}
+		excSec := extractParenBlock(raw[start:])
 		if excSec == "" {
 			excSec = raw[excIdx:]
 		}
@@ -138,7 +142,21 @@ func sumShiftMinutes(block string) int64 {
 		if sEnd < 0 {
 			break
 		}
-		startMin, ok1 := parseHHMM(rest[:sEnd])
+		inner := rest[:sEnd]
+		if fBar := strings.Index(inner, "|f|"); fBar >= 0 {
+			startMin, ok1 := parseHHMM(inner[:fBar])
+			finishStr := inner[fBar+3:]
+			if extra := strings.IndexByte(finishStr, '|'); extra >= 0 {
+				finishStr = finishStr[:extra]
+			}
+			endMin, ok2 := parseHHMM(finishStr)
+			if ok1 && ok2 && endMin > startMin {
+				total += endMin - startMin
+			}
+			search = rest[sEnd+1:]
+			continue
+		}
+		startMin, ok1 := parseHHMM(inner)
 		afterS := rest[sEnd+1:]
 		fi := strings.Index(afterS, "(f|")
 		if fi >= 0 {

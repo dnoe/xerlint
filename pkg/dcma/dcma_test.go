@@ -1,6 +1,7 @@
 package dcma
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/dnoe/xerlint/pkg/xer"
@@ -56,5 +57,66 @@ func TestAssessHealthyAndUnhealthySchedules(t *testing.T) {
 	bRep := Assess(bDoc, DefaultOptions())
 	if bRep.Grade == "A" || bRep.ScoreBps >= 5000 {
 		t.Fatalf("expected low score for broken schedule, got grade=%s score=%d", bRep.Grade, bRep.ScoreBps)
+	}
+}
+
+func TestZeroToleranceAndStrictDCMA14(t *testing.T) {
+	// NIT-566 & NIT-575: zero-tolerance threshold preservation, CS_MSOB, non-milestone denominator, 10h cal CPT, downstream CS_MFO block
+	sched := "ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\tlast_recalc_date\n%R\t1\tZ1\t2026-11-01 08:00\n" +
+		"%T\tCALENDAR\n%F\tclndr_id\tdefault_flag\tclndr_name\tday_hr_cnt\tclndr_data\n%R\t1\tY\t10h\t10.0\t\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\twbs_id\tclndr_id\ttask_code\ttask_name\ttask_type\tstatus_code\ttarget_drtn_hr_cnt\tremain_drtn_hr_cnt\ttotal_float_hr_cnt\tcstr_type\tearly_start_date\tearly_end_date\tdriving_path_flag\n" +
+		"%R\t1\t1\t1\t1\tM1\tStart Mile\tTT_Mile\tTK_NotStart\t0\t0\t0\t\t2026-11-02 08:00\t2026-11-02 08:00\tY\n" +
+		"%R\t2\t1\t1\t1\tT1\tWork 1\tTT_Task\tTK_NotStart\t100\t100\t0\tCS_MSOB\t2026-11-02 08:00\t2026-11-13 18:00\tY\n" +
+		"%R\t3\t1\t1\t1\tT2\tWork 2\tTT_Task\tTK_NotStart\t50\t50\t0\t\t2026-11-16 08:00\t2026-11-20 18:00\tY\n" +
+		"%R\t4\t1\t1\t1\tM2\tEnd Pin\tTT_FinMile\tTK_NotStart\t0\t0\t0\tCS_MFO\t2026-11-20 18:00\t2026-11-20 18:00\tY\n" +
+		"%T\tTASKPRED\n%F\ttask_pred_id\ttask_id\tpred_task_id\tproj_id\tpred_type\tlag_hr_cnt\n" +
+		"%R\t1\t2\t1\t1\tPR_FS\t0\n" +
+		"%R\t2\t4\t3\t1\tPR_FS\t0\n" + // Note: T1 lacks successor and T2 lacks predecessor (open ends!); plus an orphan link below
+		"%R\t3\t3\t9999\t1\tPR_FS\t0\n" +
+		"%E\n"
+
+	doc, err := xer.Parse([]byte(sched), xer.ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	opts := DefaultOptions()
+	opts.MaxOpenEndBps = 0
+	opts.MaxConstraintBps = 0
+	opts.RequireResources = true
+	rep := Assess(doc, opts)
+
+	byID := map[string]Metric{}
+	for _, m := range rep.Metrics {
+		byID[m.ID] = m
+	}
+	if byID["DCMA-01"].Target != "<= 0.00%" || byID["DCMA-01"].Pass {
+		t.Fatalf("expected DCMA-01 <= 0.00%% failure (orphan link ignored), got %+v", byID["DCMA-01"])
+	}
+	if byID["DCMA-05"].Numerator != 2 || byID["DCMA-05"].Pass {
+		t.Fatalf("expected CS_MSOB + CS_MFO (2 hard constraints), got %+v", byID["DCMA-05"])
+	}
+	if byID["DCMA-10"].Denominator != 2 {
+		t.Fatalf("expected non-milestone DCMA-10 denominator=2, got %d", byID["DCMA-10"].Denominator)
+	}
+	if byID["DCMA-12"].Denominator != 600*600 {
+		t.Fatalf("expected 10h calendar CPT denominator %d, got %d", 600*600, byID["DCMA-12"].Denominator)
+	}
+	if byID["DCMA-12"].Pass {
+		t.Fatalf("expected CPT to fail when critical path carries hard constraints, got %+v", byID["DCMA-12"])
+	}
+
+	// Verify downstream CS_MFO constraint blocks CPT even when selected activity is unconstrained.
+	downstreamSched := strings.Replace(sched, "CS_MSOB", "", 1)
+	downstreamSched = strings.Replace(downstreamSched, "%R\t2\t4\t3\t1\tPR_FS\t0\n", "%R\t2\t3\t2\t1\tPR_FS\t0\n%R\t4\t4\t3\t1\tPR_FS\t0\n", 1)
+	dDoc, err := xer.Parse([]byte(downstreamSched), xer.ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse downstream error: %v", err)
+	}
+	dRep := Assess(dDoc, DefaultOptions())
+	for _, m := range dRep.Metrics {
+		if m.ID == "DCMA-12" && m.Pass {
+			t.Fatalf("expected CPT to fail on downstream CS_MFO finish constraint, got %+v", m)
+		}
 	}
 }

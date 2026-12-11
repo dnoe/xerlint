@@ -10,6 +10,7 @@ const (
 	MaxTables        = 256
 	MaxRows          = 250_000
 	MaxCols          = 256
+	MaxDiagnostics   = 1000
 )
 
 var (
@@ -175,6 +176,7 @@ type Task struct {
 	LateEnd           string `json:"late_end_date,omitempty"`
 	ActualStart       string `json:"act_start_date,omitempty"`
 	ActualEnd         string `json:"act_end_date,omitempty"`
+	RestartDate       string `json:"restart_date,omitempty"`
 	TargetStart       string `json:"target_start_date,omitempty"`
 	TargetEnd         string `json:"target_end_date,omitempty"`
 	DrivingPathFlag   bool   `json:"driving_path_flag"`
@@ -189,6 +191,7 @@ type Task struct {
 	LateEndTime     *time.Time `json:"-"`
 	ActualStartTime *time.Time `json:"-"`
 	ActualEndTime   *time.Time `json:"-"`
+	RestartTime     *time.Time `json:"-"`
 	TargetStartTime *time.Time `json:"-"`
 	TargetEndTime   *time.Time `json:"-"`
 }
@@ -269,6 +272,14 @@ type UDFValue struct {
 	CodeID string `json:"udf_code_id,omitempty"`
 }
 
+type TaskMemo struct {
+	MemoID     string `json:"memo_id,omitempty"`
+	TaskID     string `json:"task_id,omitempty"`
+	MemoTypeID string `json:"memo_type_id,omitempty"`
+	ProjID     string `json:"proj_id,omitempty"`
+	Text       string `json:"task_memo,omitempty"`
+}
+
 type Document struct {
 	Dialect           Dialect            `json:"dialect"`
 	RawBytes          int                `json:"raw_bytes"`
@@ -281,6 +292,7 @@ type Document struct {
 	WBS               []WBS              `json:"wbs,omitempty"`
 	Calendars         []Calendar         `json:"calendars,omitempty"`
 	Tasks             []Task             `json:"tasks,omitempty"`
+	TaskMemos         []TaskMemo         `json:"task_memos,omitempty"`
 	Predecessors      []Predecessor      `json:"predecessors,omitempty"`
 	Resources         []Resource         `json:"resources,omitempty"`
 	TaskResources     []TaskResource     `json:"task_resources,omitempty"`
@@ -292,6 +304,22 @@ type Document struct {
 	RawTables         []RawTable         `json:"-"`
 	POBS              POBSStats          `json:"pobs"`
 	Diagnostics       []Diagnostic       `json:"diagnostics"`
+	diagTruncated     bool
+}
+
+func (d *Document) appendDiagnostic(diag Diagnostic) {
+	if len(d.Diagnostics) >= MaxDiagnostics {
+		if !d.diagTruncated {
+			d.diagTruncated = true
+			d.Diagnostics[len(d.Diagnostics)-1] = Diagnostic{
+				Severity: SeverityWarning,
+				Code:     "WARN_DIAGNOSTICS_TRUNCATED",
+				Message:  "diagnostics truncated after reaching maximum 1000 entries",
+			}
+		}
+		return
+	}
+	d.Diagnostics = append(d.Diagnostics, diag)
 }
 
 func (d *Document) HasErrors() bool {

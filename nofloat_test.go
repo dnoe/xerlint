@@ -31,10 +31,13 @@ func TestNoFloatArithmeticInModule(t *testing.T) {
 			t.Fatalf("ParseFile(%s): %v", path, parseErr)
 		}
 		ast.Inspect(f, func(n ast.Node) bool {
-			id, ok := n.(*ast.Ident)
-			if ok && (id.Name == "float32" || id.Name == "float64") {
+			if id, ok := n.(*ast.Ident); ok && (id.Name == "float32" || id.Name == "float64") {
 				pos := fset.Position(id.Pos())
 				t.Errorf("prohibited %s identifier at %s:%d:%d", id.Name, path, pos.Line, pos.Column)
+			}
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.FLOAT {
+				pos := fset.Position(lit.Pos())
+				t.Errorf("prohibited float literal %s at %s:%d:%d", lit.Value, path, pos.Line, pos.Column)
 			}
 			return true
 		})

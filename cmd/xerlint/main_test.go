@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"strings"
@@ -69,4 +70,27 @@ func TestCLISubcommandsAndMCP(t *testing.T) {
 func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestMCPBoundedLineAndHTTPWarning(t *testing.T) {
+	// NIT-579: readBoundedLine rejects oversized lines without unbounded buffering.
+	oversize := strings.Repeat("a", maxMCPMessageBytes+32) + "\n"
+	if _, _, err := readMCPMessage(bufio.NewReader(strings.NewReader(oversize))); err == nil {
+		t.Fatal("expected error for oversized MCP line")
+	}
+
+	// NIT-581: plain http:// non-localhost warning when XERHOOK_API_KEY present
+	t.Setenv("XERHOOK_API_KEY", "xh_live_dummy")
+	var out, errBuf bytes.Buffer
+	warnInsecureEndpoint("http://api.example.com/v1/parse", &errBuf)
+	if !strings.Contains(errBuf.String(), "WARNING:") {
+		t.Fatalf("expected http warning, got %q", errBuf.String())
+	}
+	errBuf.Reset()
+	warnInsecureEndpoint("http://127.0.0.1:8080/v1/parse", &errBuf)
+	warnInsecureEndpoint("https://api.xerhook.dev/v1/parse", &errBuf)
+	if errBuf.Len() != 0 {
+		t.Fatalf("unexpected warning for localhost/https: %q", errBuf.String())
+	}
+	_ = out
 }

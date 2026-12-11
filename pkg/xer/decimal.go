@@ -34,7 +34,11 @@ func ParseScaledInt64(raw string, scale int) (int64, error) {
 	if s == "" {
 		return 0, ErrInvalidDecimal
 	}
-	// Reject scientific notation, NaN, Inf, commas.
+	// Allow single locale decimal comma when no dot is present (e.g. EU P6 "8,5").
+	// Reject multiple separators, scientific notation, NaN, Inf.
+	if strings.IndexByte(s, '.') < 0 && strings.Count(s, ",") == 1 {
+		s = strings.Replace(s, ",", ".", 1)
+	}
 	dotIdx := -1
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -125,16 +129,31 @@ func FormatScaledInt64(v int64, scale int) string {
 }
 
 // HoursE4ToMinutes converts hours scaled by 1e4 (e.g. 8.0000h = 80000) to rounded integer minutes.
+// Saturates on extreme int64 bounds instead of overflowing.
 func HoursE4ToMinutes(hoursE4 int64) int64 {
 	if hoursE4 == 0 {
 		return 0
+	}
+	if hoursE4 == math.MinInt64 {
+		return (math.MinInt64 / 500) * 3
 	}
 	// hoursE4 * 60 / 10000 = hoursE4 * 3 / 500
 	neg := hoursE4 < 0
 	if neg {
 		hoursE4 = -hoursE4
 	}
-	mins := (hoursE4*3 + 250) / 500
+	const maxSafe = (math.MaxInt64 - 250) / 3
+	var mins int64
+	if hoursE4 > maxSafe {
+		q, r := hoursE4/500, hoursE4%500
+		if q > math.MaxInt64/3 {
+			mins = math.MaxInt64
+		} else {
+			mins = q*3 + (r*3+250)/500
+		}
+	} else {
+		mins = (hoursE4*3 + 250) / 500
+	}
 	if neg {
 		return -mins
 	}
@@ -142,15 +161,25 @@ func HoursE4ToMinutes(hoursE4 int64) int64 {
 }
 
 // MinutesToHoursE4 converts integer minutes to hours scaled by 1e4 (exact for multiples of 6 min; rounded otherwise).
+// Saturates on extreme int64 bounds instead of overflowing.
 func MinutesToHoursE4(mins int64) int64 {
 	if mins == 0 {
 		return 0
+	}
+	if mins == math.MinInt64 {
+		return math.MinInt64
 	}
 	neg := mins < 0
 	if neg {
 		mins = -mins
 	}
-	h := (mins*500 + 1) / 3
+	const maxSafe = (math.MaxInt64 - 1) / 500
+	var h int64
+	if mins > maxSafe {
+		h = math.MaxInt64
+	} else {
+		h = (mins*500 + 1) / 3
+	}
 	if neg {
 		return -h
 	}

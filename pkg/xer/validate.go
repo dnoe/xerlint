@@ -27,7 +27,7 @@ func ValidateDocument(doc *Document) {
 	}
 	for _, w := range doc.WBS {
 		if w.ParentWBSID != "" && !wbsSet[w.ParentWBSID] && !w.ProjNode {
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityWarning,
 				Code:     "WARN_ORPHAN_WBS_PARENT",
 				Table:    "PROJWBS",
@@ -62,7 +62,7 @@ func ValidateDocument(doc *Document) {
 		if t.TaskCode != "" {
 			key := t.ProjID + "\x00" + t.TaskCode
 			if seenTaskCode[key] {
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_DUPLICATE_TASK_CODE",
 					Line:     t.Line,
@@ -75,7 +75,7 @@ func ValidateDocument(doc *Document) {
 			seenTaskCode[key] = true
 		}
 		if len(doc.WBS) > 0 && t.WBSID != "" && !wbsSet[t.WBSID] {
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
 				Code:     "ERR_ORPHAN_WBS_FK",
 				Line:     t.Line,
@@ -86,7 +86,7 @@ func ValidateDocument(doc *Document) {
 			})
 		}
 		if len(doc.Calendars) > 0 && t.ClndrID != "" && !calSet[t.ClndrID] {
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
 				Code:     "ERR_ORPHAN_CALENDAR_FK",
 				Line:     t.Line,
@@ -99,7 +99,7 @@ func ValidateDocument(doc *Document) {
 
 		// Date ordering & Data Date checks
 		if t.EarlyStartTime != nil && t.EarlyEndTime != nil && t.EarlyEndTime.Before(*t.EarlyStartTime) {
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
 				Code:     "ERR_INVERTED_EARLY_DATES",
 				Line:     t.Line,
@@ -110,7 +110,7 @@ func ValidateDocument(doc *Document) {
 			})
 		}
 		if t.TargetStartTime != nil && t.TargetEndTime != nil && t.TargetEndTime.Before(*t.TargetStartTime) {
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
 				Code:     "ERR_INVERTED_TARGET_DATES",
 				Line:     t.Line,
@@ -121,7 +121,7 @@ func ValidateDocument(doc *Document) {
 			})
 		}
 		if t.ActualStartTime != nil && t.ActualEndTime != nil && t.ActualEndTime.Before(*t.ActualStartTime) {
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
 				Code:     "ERR_INVERTED_ACTUAL_DATES",
 				Line:     t.Line,
@@ -135,7 +135,7 @@ func ValidateDocument(doc *Document) {
 		if p := projDataDate[t.ProjID]; p != nil && p.LastRecalcTime != nil {
 			dd := *p.LastRecalcTime
 			if t.ActualStartTime != nil && t.ActualStartTime.After(dd) {
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_ACTUAL_AFTER_DATA_DATE",
 					Line:     t.Line,
@@ -146,7 +146,7 @@ func ValidateDocument(doc *Document) {
 				})
 			}
 			if t.ActualEndTime != nil && t.ActualEndTime.After(dd) {
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_ACTUAL_AFTER_DATA_DATE",
 					Line:     t.Line,
@@ -156,8 +156,9 @@ func ValidateDocument(doc *Document) {
 					Message:  fmt.Sprintf("activity %s actual finish (%s) is after project Data Date (%s)", t.TaskCode, t.ActualEnd, p.LastRecalcDate),
 				})
 			}
-			if t.StatusCode != "TK_Complete" && t.EarlyStartTime != nil && t.EarlyStartTime.Before(dd) {
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			if t.StatusCode != "TK_Complete" && t.EarlyStartTime != nil && t.EarlyStartTime.Before(dd) &&
+				!(t.StatusCode == "TK_Active" && t.RestartTime != nil && !t.RestartTime.Before(dd)) {
+				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityWarning,
 					Code:     "WARN_FORECAST_BEFORE_DATA_DATE",
 					Line:     t.Line,
@@ -181,7 +182,7 @@ func ValidateDocument(doc *Document) {
 		_, okSucc := taskByID[pr.TaskID]
 		_, okPred := taskByID[pr.PredTaskID]
 		if !okSucc {
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
 				Code:     "ERR_ORPHAN_TASKPRED_FK",
 				Line:     pr.Line,
@@ -192,7 +193,7 @@ func ValidateDocument(doc *Document) {
 			})
 		}
 		if !okPred {
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
 				Code:     "ERR_ORPHAN_TASKPRED_FK",
 				Line:     pr.Line,
@@ -204,7 +205,7 @@ func ValidateDocument(doc *Document) {
 		}
 		if okSucc && okPred {
 			if pr.TaskID == pr.PredTaskID {
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_SELF_LOOP_LOGIC",
 					Line:     pr.Line,
@@ -221,7 +222,7 @@ func ValidateDocument(doc *Document) {
 	// Validate TASKRSRC foreign keys.
 	for _, tr := range doc.TaskResources {
 		if _, ok := taskByID[tr.TaskID]; !ok {
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
 				Code:     "ERR_ORPHAN_TASKRSRC_FK",
 				Table:    "TASKRSRC",
@@ -231,7 +232,7 @@ func ValidateDocument(doc *Document) {
 			})
 		}
 		if len(doc.Resources) > 0 && tr.RsrcID != "" && !rsrcSet[tr.RsrcID] {
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
 				Code:     "ERR_ORPHAN_TASKRSRC_FK",
 				Table:    "TASKRSRC",
@@ -277,7 +278,7 @@ func ValidateDocument(doc *Document) {
 		if len(cycleCodes) > 15 {
 			cycleCodes = append(cycleCodes[:15], "...")
 		}
-		doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+		doc.appendDiagnostic(Diagnostic{
 			Severity: SeverityError,
 			Code:     "ERR_LOGIC_CYCLE",
 			Table:    "TASKPRED",

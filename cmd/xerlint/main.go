@@ -95,11 +95,41 @@ Exit codes:
   3  API spend cap reached (429) or invalid/missing API key (401)`)
 }
 
+func readBoundedFile(path string) ([]byte, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.IsDir() && st.Size() > xer.MaxScheduleBytes {
+		return nil, fmt.Errorf("%w: %s (%d bytes exceeds %d limit)", xer.ErrTooLarge, path, st.Size(), xer.MaxScheduleBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, int64(xer.MaxScheduleBytes)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > xer.MaxScheduleBytes {
+		return nil, fmt.Errorf("%w: %s exceeds %d bytes", xer.ErrTooLarge, path, xer.MaxScheduleBytes)
+	}
+	return data, nil
+}
+
 func readInput(args []string, stdin io.Reader) ([]byte, error) {
 	if len(args) == 0 || args[0] == "-" {
-		return io.ReadAll(io.LimitReader(stdin, 26<<20))
+		data, err := io.ReadAll(io.LimitReader(stdin, int64(xer.MaxScheduleBytes)+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > xer.MaxScheduleBytes {
+			return nil, fmt.Errorf("%w: stdin exceeds %d bytes", xer.ErrTooLarge, xer.MaxScheduleBytes)
+		}
+		return data, nil
 	}
-	return os.ReadFile(args[0])
+	return readBoundedFile(args[0])
 }
 
 func writeOutput(outPath string, data []byte, stdout io.Writer) error {
@@ -308,6 +338,9 @@ func cmdRedact(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "write error: %v\n", wErr)
 		return 2
 	}
+	if sum.GeneratedSalt {
+		fmt.Fprintln(stderr, "Note: generated ephemeral per-run HMAC salt (pass --salt STR for deterministic pseudonyms across runs)")
+	}
 	fmt.Fprintf(stderr, "Redacted XER: %d strings masked, %d cost fields zeroed, %d POBS rows stripped\n",
 		sum.StringsRedacted, sum.CostsScrubbed, sum.POBSRowsRemoved)
 	return 0
@@ -388,12 +421,12 @@ func cmdDiff(args []string, stdout, stderr io.Writer, httpClient *http.Client) i
 		fmt.Fprintln(stderr, "usage: xerlint diff --api <baseline.xer> <update.xer>")
 		return 2
 	}
-	b1, err := os.ReadFile(fs.Args()[0])
+	b1, err := readBoundedFile(fs.Args()[0])
 	if err != nil {
 		fmt.Fprintf(stderr, "read baseline error: %v\n", err)
 		return 2
 	}
-	b2, err := os.ReadFile(fs.Args()[1])
+	b2, err := readBoundedFile(fs.Args()[1])
 	if err != nil {
 		fmt.Fprintf(stderr, "read update error: %v\n", err)
 		return 2
@@ -442,12 +475,28 @@ func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpCl
 	return code
 }
 
+func warnInsecureEndpoint(reqURL string, stderr io.Writer) {
+	u, err := url.Parse(reqURL)
+	if err != nil {
+		return
+	}
+	if !strings.EqualFold(u.Scheme, "http") {
+		return
+	}
+	h := strings.ToLower(u.Hostname())
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return
+	}
+	fmt.Fprintf(stderr, "WARNING: sending XERHOOK_API_KEY over unencrypted http:// endpoint (%s); use https://\n", u.Redacted())
+}
+
 func callHostedAPI(reqURL, contentType string, body []byte, spendCap string, stdout, stderr io.Writer, httpClient *http.Client) int {
 	apiKey := strings.TrimSpace(os.Getenv("XERHOOK_API_KEY"))
 	if apiKey == "" {
 		fmt.Fprintln(stderr, "XERHOOK_API_KEY is not set (get a free 20-unit/mo sandbox key at https://xerhook.dev)")
 		return 3
 	}
+	warnInsecureEndpoint(reqURL, stderr)
 	req, err := http.NewRequest(http.MethodPost, reqURL, bytes.NewReader(body))
 	if err != nil {
 		fmt.Fprintf(stderr, "request error: %v\n", err)
@@ -499,11 +548,31 @@ type mcpError struct {
 	Message string `json:"message"`
 }
 
-const maxMCPMessageBytes = 16 << 20
+const (
+	maxMCPMessageBytes = 16 << 20
+	maxMCPHeaderBytes  = 64 << 10
+)
+
+func readBoundedLine(r *bufio.Reader, maxLen int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxLen {
+			return "", fmt.Errorf("MCP line exceeds %d byte limit", maxLen)
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return string(buf), nil
+		}
+		if err != bufio.ErrBufferFull {
+			return string(buf), err
+		}
+	}
+}
 
 func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readBoundedLine(r, maxMCPMessageBytes)
 		if len(line) == 0 && err != nil {
 			return nil, false, err
 		}
@@ -521,7 +590,7 @@ func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
 				return nil, true, fmt.Errorf("invalid Content-Length %q", lenStr)
 			}
 			for {
-				hLine, hErr := r.ReadString('\n')
+				hLine, hErr := readBoundedLine(r, maxMCPHeaderBytes)
 				if strings.TrimSpace(hLine) == "" {
 					break
 				}

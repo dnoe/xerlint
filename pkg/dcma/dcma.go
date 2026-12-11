@@ -2,6 +2,7 @@ package dcma
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -21,6 +22,7 @@ type Options struct {
 	MinCPLIE4        int64 // default 9500 (0.9500)
 	MinBEIE4         int64 // default 9500 (0.9500)
 	RequireResources bool  // if true, DCMA-10 counts in grade even when schedule has 0 TASKRSRC rows
+	ExactThresholds  bool  // when true, explicit 0% Bps/E4 thresholds are preserved rather than defaulted
 }
 
 func DefaultOptions() Options {
@@ -36,6 +38,7 @@ func DefaultOptions() Options {
 		MaxMissedBps:     500,
 		MinCPLIE4:        9500,
 		MinBEIE4:         9500,
+		ExactThresholds:  true,
 	}
 }
 
@@ -80,31 +83,37 @@ func (o Options) withDefaults() Options {
 	if o.MaxFloatDays <= 0 {
 		o.MaxFloatDays = d.MaxFloatDays
 	}
-	if o.MaxOpenEndBps <= 0 {
+	unset := func(v int64) bool {
+		if o.ExactThresholds {
+			return v < 0
+		}
+		return v <= 0
+	}
+	if unset(o.MaxOpenEndBps) {
 		o.MaxOpenEndBps = d.MaxOpenEndBps
 	}
-	if o.MaxLagBps <= 0 {
+	if unset(o.MaxLagBps) {
 		o.MaxLagBps = d.MaxLagBps
 	}
-	if o.MinFSBps <= 0 {
+	if unset(o.MinFSBps) {
 		o.MinFSBps = d.MinFSBps
 	}
-	if o.MaxConstraintBps <= 0 {
+	if unset(o.MaxConstraintBps) {
 		o.MaxConstraintBps = d.MaxConstraintBps
 	}
-	if o.MaxHighFloatBps <= 0 {
+	if unset(o.MaxHighFloatBps) {
 		o.MaxHighFloatBps = d.MaxHighFloatBps
 	}
-	if o.MaxHighDurBps <= 0 {
+	if unset(o.MaxHighDurBps) {
 		o.MaxHighDurBps = d.MaxHighDurBps
 	}
-	if o.MaxMissedBps <= 0 {
+	if unset(o.MaxMissedBps) {
 		o.MaxMissedBps = d.MaxMissedBps
 	}
-	if o.MinCPLIE4 <= 0 {
+	if unset(o.MinCPLIE4) {
 		o.MinCPLIE4 = d.MinCPLIE4
 	}
-	if o.MinBEIE4 <= 0 {
+	if unset(o.MinBEIE4) {
 		o.MinBEIE4 = d.MinBEIE4
 	}
 	return o
@@ -112,7 +121,7 @@ func (o Options) withDefaults() Options {
 
 func isHardConstraint(c string) bool {
 	switch c {
-	case "CS_MSO", "CS_MFO", "CS_MANDSTART", "CS_MANDFIN", "CS_MEO", "CS_MEOA", "CS_ALAP":
+	case "CS_MSO", "CS_MFO", "CS_MANDSTART", "CS_MANDFIN", "CS_MEO", "CS_MEOA", "CS_MSOB", "CS_MFOB", "CS_SNLT", "CS_FNLT":
 		return true
 	default:
 		return false
@@ -195,15 +204,23 @@ func Assess(doc *xer.Document, opts Options) Report {
 		taskByID[t.TaskID] = t
 	}
 
+	var activeRelCount int64
 	for _, pr := range doc.Predecessors {
+		pTask, okPred := taskByID[pr.PredTaskID]
+		sTask, okSucc := taskByID[pr.TaskID]
+		if !okPred || !okSucc {
+			continue
+		}
+		if pTask.TaskType == "TT_WBS" || sTask.TaskType == "TT_WBS" || isSummaryOrLOE(pTask.TaskType) || isSummaryOrLOE(sTask.TaskType) {
+			continue
+		}
 		hasPred[pr.TaskID] = true
 		hasSucc[pr.PredTaskID] = true
-		label := pr.PredTaskID + "->" + pr.TaskID
-		if pTask, ok := taskByID[pr.PredTaskID]; ok {
-			if sTask, ok2 := taskByID[pr.TaskID]; ok2 {
-				label = pTask.TaskCode + "->" + sTask.TaskCode
-			}
+		if pTask.StatusCode == "TK_Complete" && sTask.StatusCode == "TK_Complete" {
+			continue
 		}
+		activeRelCount++
+		label := pTask.TaskCode + "->" + sTask.TaskCode
 		if pr.LagMin < 0 {
 			leadsCount++
 			leadCodes = appendLimited(leadCodes, label)
@@ -223,7 +240,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 		rsrcAssigned[tr.TaskID] = true
 	}
 
-	var incompleteNonWBS, incompleteLogicEligible, incompleteNoRsrc int64
+	var incompleteNonWBS, incompleteLogicEligible, incompleteNonMilestone, incompleteNoRsrc int64
 	var openEnds, hardCstr, highFloat, negFloat, highDur, invalidDates int64
 	var missedTasks, baselineDue, baselineTotal int64
 	var completedCount, incompleteCount int64
@@ -323,7 +340,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 				}
 			}
 
-			if t.TargetDrtnMin > opts.MaxDurationDays*minPerDay {
+			if t.TargetDrtnMin > opts.MaxDurationDays*minPerDay && !isMilestoneOrSummaryOrLOE(t.TaskType) {
 				highDur++
 				highDurCodes = appendLimited(highDurCodes, t.TaskCode)
 			}
@@ -334,15 +351,18 @@ func Assess(doc *xer.Document, opts Options) Report {
 			hardCstrCodes = appendLimited(hardCstrCodes, t.TaskCode)
 		}
 
-		if !isMilestoneOrSummaryOrLOE(t.TaskType) && !rsrcAssigned[t.TaskID] && t.PrimaryRsrcID == "" {
-			incompleteNoRsrc++
-			noRsrcCodes = appendLimited(noRsrcCodes, t.TaskCode)
+		if !isMilestoneOrSummaryOrLOE(t.TaskType) {
+			incompleteNonMilestone++
+			if !rsrcAssigned[t.TaskID] && t.PrimaryRsrcID == "" {
+				incompleteNoRsrc++
+				noRsrcCodes = appendLimited(noRsrcCodes, t.TaskCode)
+			}
 		}
 	}
 
 	rep.IncompleteActivities = int(incompleteCount)
 	rep.CompletedActivities = int(completedCount)
-	rep.TotalRelationships = len(doc.Predecessors)
+	rep.TotalRelationships = int(activeRelCount)
 	rep.ResourceLoaded = len(doc.TaskResources) > 0
 	rep.BaselineLoaded = baselineTotal > 0
 
@@ -364,7 +384,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 	}
 
 	// 2. Leads
-	relDen := int64(len(doc.Predecessors))
+	relDen := activeRelCount
 	m2Ratio := ratioBps(leadsCount, relDen)
 	m2 := Metric{
 		ID:                 "DCMA-02",
@@ -466,19 +486,19 @@ func Assess(doc *xer.Document, opts Options) Report {
 	}
 
 	// 8. High Duration
-	m8Ratio := ratioBps(highDur, incompleteLogicEligible)
+	m8Ratio := ratioBps(highDur, incompleteNonMilestone)
 	m8 := Metric{
 		ID:                 "DCMA-08",
 		Name:               fmt.Sprintf("High Duration (>%dd)", opts.MaxDurationDays),
 		Category:           "duration",
-		Applicable:         incompleteLogicEligible > 0,
-		Pass:               incompleteLogicEligible == 0 || m8Ratio <= opts.MaxHighDurBps,
+		Applicable:         incompleteNonMilestone > 0,
+		Pass:               incompleteNonMilestone == 0 || m8Ratio <= opts.MaxHighDurBps,
 		Numerator:          highDur,
-		Denominator:        incompleteLogicEligible,
+		Denominator:        incompleteNonMilestone,
 		RatioBps:           m8Ratio,
 		Target:             "<= " + formatBpsPct(opts.MaxHighDurBps),
 		Actual:             formatBpsPct(m8Ratio),
-		Summary:            fmt.Sprintf("%d incomplete activities exceed %d working days original duration", highDur, opts.MaxDurationDays),
+		Summary:            fmt.Sprintf("%d of %d incomplete non-milestone activities exceed %d working days original duration", highDur, incompleteNonMilestone, opts.MaxDurationDays),
 		OffendingTaskCodes: highDurCodes,
 	}
 
@@ -502,19 +522,19 @@ func Assess(doc *xer.Document, opts Options) Report {
 
 	// 10. Resources
 	rsrcApp := rep.ResourceLoaded || opts.RequireResources
-	m10Ratio := ratioBps(incompleteNoRsrc, incompleteLogicEligible)
+	m10Ratio := ratioBps(incompleteNoRsrc, incompleteNonMilestone)
 	m10 := Metric{
 		ID:                 "DCMA-10",
 		Name:               "Resource Assignments",
 		Category:           "resources",
-		Applicable:         rsrcApp && incompleteLogicEligible > 0,
+		Applicable:         rsrcApp && incompleteNonMilestone > 0,
 		Pass:               !rsrcApp || incompleteNoRsrc == 0,
 		Numerator:          incompleteNoRsrc,
-		Denominator:        incompleteLogicEligible,
+		Denominator:        incompleteNonMilestone,
 		RatioBps:           m10Ratio,
 		Target:             "0% missing (when resource-loaded)",
 		Actual:             formatBpsPct(m10Ratio),
-		Summary:            fmt.Sprintf("%d incomplete non-milestone activities lack resource assignments (resource_loaded=%v)", incompleteNoRsrc, rep.ResourceLoaded),
+		Summary:            fmt.Sprintf("%d of %d incomplete non-milestone activities lack resource assignments (resource_loaded=%v)", incompleteNoRsrc, incompleteNonMilestone, rep.ResourceLoaded),
 		OffendingTaskCodes: noRsrcCodes,
 	}
 
@@ -537,6 +557,10 @@ func Assess(doc *xer.Document, opts Options) Report {
 	}
 
 	// 12. Critical Path Test (CPM integer forward pass + 600-day slip test)
+	minPerDayDefault := int64(480)
+	if defaultCal != nil && defaultCal.MinutesPerDay > 0 {
+		minPerDayDefault = defaultCal.MinutesPerDay
+	}
 	cptPass, cptMakespanMin, cptSlipMin, cptCritCode, cptReason := runCriticalPathTest(doc, defaultCal)
 	rep.CriticalPathMinutes = cptMakespanMin
 	if hasCritFloat {
@@ -549,7 +573,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 		Applicable:  incompleteLogicEligible > 0,
 		Pass:        incompleteLogicEligible == 0 || cptPass,
 		Numerator:   cptSlipMin,
-		Denominator: 600 * 480,
+		Denominator: 600 * minPerDayDefault,
 		Target:      "600-day critical activity delay slips finish by 600 days",
 		Actual:      cptReason,
 		Summary:     fmt.Sprintf("CPT on %s: %s", cptCritCode, cptReason),
@@ -558,7 +582,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 	// 13. CPLI = (CPL + TotalFloat) / CPL
 	cplMin := cptMakespanMin
 	if dataDate != nil && maxEarlyEnd != nil && maxEarlyEnd.After(*dataDate) {
-		calCPL := defaultCal.WorkingDaysBetween(*dataDate, *maxEarlyEnd) * 480
+		calCPL := defaultCal.WorkingDaysBetween(*dataDate, *maxEarlyEnd) * minPerDayDefault
 		if calCPL > cplMin {
 			cplMin = calCPL
 		}
@@ -569,6 +593,8 @@ func Assess(doc *xer.Document, opts Options) Report {
 		num := cplMin + rep.ProjectFloatMinutes
 		if num < 0 {
 			cpliE4 = 0
+		} else if num > (math.MaxInt64-cplMin/2)/10000 {
+			cpliE4 = (num/cplMin)*10000 + ((num%cplMin)*10000+cplMin/2)/cplMin
 		} else {
 			cpliE4 = (num*10000 + cplMin/2) / cplMin
 		}
@@ -751,24 +777,29 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar) (pass bool
 		return true, 0, 0, "milestone-only", "zero remaining CPM duration"
 	}
 
-	// Pick the driving critical activity: prefer explicit lowest total_float_min that sits on max EarlyFinish path,
-	// or an activity with EF == baseMakespan or DrivingPathFlag.
+	// Pick the driving critical activity: honor explicit DrivingPathFlag candidates first,
+	// falling back to longest-path early-finish chain when none are flagged.
 	var bestID string
-	var bestEF int64 = -1
+	var bestScore int64 = -1
+	hasDrivingFlag := false
 	for _, id := range order {
-		t := active[id]
-		score := baseEF[id]
-		if t.DrivingPathFlag {
-			score += 1_000_000
-		}
-		if bestID == "" || score > bestEF {
-			bestID = id
-			bestEF = score
+		if active[id].DrivingPathFlag {
+			hasDrivingFlag = true
+			break
 		}
 	}
-	// If the chosen activity has a hard MSO/MFO constraint or another parallel longer branch, pick the earliest driving predecessor on the longest path.
-	if len(order) > 0 {
-		// Find activity reaching baseMakespan, walk back to an activity with predecessors or earliest start on critical chain.
+	for _, id := range order {
+		t := active[id]
+		if hasDrivingFlag && !t.DrivingPathFlag {
+			continue
+		}
+		score := baseEF[id]
+		if bestID == "" || score > bestScore {
+			bestID = id
+			bestScore = score
+		}
+	}
+	if !hasDrivingFlag && len(order) > 0 {
 		for _, id := range order {
 			if baseEF[id] == baseMakespan {
 				bestID = id
@@ -800,14 +831,43 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar) (pass bool
 		critCode = bestID
 	}
 
+	// Check both the selected critical activity and any downstream reachable activities
+	// for hard constraints blocking an unconstrained forward CPM slip.
+	firstHardConstraint := func(t xer.Task) (string, bool) {
+		for _, c := range []string{t.ConstraintType, t.ConstraintType2} {
+			if isHardConstraint(c) {
+				return c, true
+			}
+		}
+		return "", false
+	}
+	if cType, ok := firstHardConstraint(active[bestID]); ok {
+		return false, baseMakespan, 0, critCode, fmt.Sprintf("critical activity %s has hard constraint %s blocking CPM slip", critCode, cType)
+	}
+	reachQueue := []string{bestID}
+	reachSeen := map[string]bool{bestID: true}
+	for len(reachQueue) > 0 {
+		cur := reachQueue[0]
+		reachQueue = reachQueue[1:]
+		for _, e := range adj[cur] {
+			if !reachSeen[e.succID] {
+				reachSeen[e.succID] = true
+				if cType, ok := firstHardConstraint(active[e.succID]); ok {
+					sCode := active[e.succID].TaskCode
+					if sCode == "" {
+						sCode = e.succID
+					}
+					return false, baseMakespan, 0, critCode, fmt.Sprintf("downstream critical activity %s has hard constraint %s blocking CPM slip", sCode, cType)
+				}
+				reachQueue = append(reachQueue, e.succID)
+			}
+		}
+	}
+
 	delayMin := 600 * minPerDay
 	newMakespan, _ := forwardPass(bestID, delayMin)
 	slipMin = newMakespan - baseMakespan
 
-	// If the chosen critical activity has a hard finish constraint or severed successor, slipMin < delayMin.
-	if isHardConstraint(active[bestID].ConstraintType) {
-		return false, baseMakespan, 0, critCode, fmt.Sprintf("critical activity %s has hard constraint %s blocking CPM slip", critCode, active[bestID].ConstraintType)
-	}
 	if slipMin < delayMin {
 		return false, baseMakespan, slipMin, critCode, fmt.Sprintf("slipped %d min vs expected %d min (+600d)", slipMin, delayMin)
 	}

@@ -59,3 +59,45 @@ func TestRedactPreservesDCMAInvariance(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactExtendedFieldsAndEphemeralSalt(t *testing.T) {
+	// NIT-577: Leading blank line, ephemeral per-run salt when Salt=="", 12-hex tags, extended tables/cols, multiline TASKMEMO
+	raw := "\n\nERMHDR\t22.12\t2026-11-01\tProject\tjdoe\tSENSITIVE_DB\tJane Secret\tUSD\n" +
+		"%T\tCALENDAR\n%F\tclndr_id\tdefault_flag\tclndr_name\tday_hr_cnt\tclndr_data\n%R\t1\tY\tSecret Corp Calendar\t8.0\t\n" +
+		"%T\tROLES\n%F\trole_id\trole_short_name\trole_name\trole_descr\n%R\t1\tPM\tSenior Director PM\tExec lead\n" +
+		"%T\tRSRC\n%F\trsrc_id\trsrc_name\tphone_num\trsrc_title_name\trsrc_notes\tuser_id\n%R\t7\tBob\t555-0199\tPrincipal VP\tPrivate note\tjdoe\n" +
+		"%T\tDOCUMENT\n%F\tdoc_id\tdoc_name\tdoc_short_name\tauthor_name\tpublic_loc\tprivate_loc\n%R\t1\tSecret Spec.pdf\tSPEC\tJane Doe\t/mnt/private/client.pdf\tC:\\Secret\\bid.xlsx\n" +
+		"%T\tPROJCOST\n%F\tcost_id\tcost_name\tcost_descr\tpo_number\tvendor_name\ttarget_cost\n%R\t1\tCrane\tConfidential lift scope\tPO-998877\tAcme Cranes\t50000.00\n" +
+		"%T\tUDFVALUE\n%F\tudf_type_id\tfk_id\tproj_id\tudf_number\tudf_text\n%R\t1\t1\t1\t98765.43\tSensitive UDF\n" +
+		"%T\tTASKMEMO\n%F\tmemo_id\ttask_id\tmemo_type_id\tproj_id\ttask_memo\n%R\t1\t1\t1\t1\tFirst secret line\nContinuation leak line\n" +
+		"%E\n"
+
+	out1, sum1, err := RedactXER([]byte(raw), Options{ScrubCosts: true})
+	if err != nil {
+		t.Fatalf("RedactXER error: %v", err)
+	}
+	out2, _, err := RedactXER([]byte(raw), Options{ScrubCosts: true})
+	if err != nil {
+		t.Fatalf("RedactXER error 2: %v", err)
+	}
+	if !sum1.GeneratedSalt {
+		t.Fatal("expected GeneratedSalt=true when Salt empty")
+	}
+	if string(out1) == string(out2) {
+		t.Fatal("expected unique CSPRNG ephemeral salt per run when Salt is omitted")
+	}
+	red := string(out1)
+	for _, secret := range []string{
+		"SENSITIVE_DB", "Jane Secret", "Secret Corp Calendar", "Senior Director PM", "Exec lead",
+		"555-0199", "Principal VP", "Private note", "Secret Spec.pdf", "/mnt/private/client.pdf",
+		"PO-998877", "Confidential lift scope", "98765.43", "50000.00", "First secret line", "Continuation leak line",
+	} {
+		if strings.Contains(red, secret) {
+			t.Fatalf("leaked sensitive field %q in:\n%s", secret, red)
+		}
+	}
+	// Verify >= 12 hex char HMAC tag ("RSRC-XXXXXXXXXXXX")
+	if idx := strings.Index(red, "ROLE-"); idx < 0 || len(red[idx+5:]) < 12 {
+		t.Fatalf("expected >=12 hex char ROLE tag in %s", red)
+	}
+}

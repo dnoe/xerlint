@@ -71,6 +71,33 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 	colIdx := map[string]int{}
 	totalRows := 0
 	sawEOF := false
+	var pendingRow []string
+	var pendingLine int
+
+	flushPendingRow := func() {
+		if pendingRow == nil || curTable == nil {
+			pendingRow = nil
+			return
+		}
+		vals := pendingRow
+		lineNo := pendingLine
+		pendingRow = nil
+
+		if len(vals) != len(curTable.Fields) {
+			doc.appendDiagnostic(Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_XER_COLUMN_MISMATCH",
+				Line:     lineNo,
+				Table:    curTable.Name,
+				Message:  fmt.Sprintf("table %s expected %d columns, got %d", curTable.Name, len(curTable.Fields), len(vals)),
+			})
+		}
+		for j := range vals {
+			vals[j] = DecodeP6Cell(vals[j])
+		}
+		curTable.Rows = append(curTable.Rows, vals)
+		doc.ingestRow(curTable.Name, lineNo, colIdx, vals)
+	}
 
 	// Skip leading blank lines if any before ERMHDR.
 	startIdx := 0
@@ -113,10 +140,14 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 		lineNo := i + 1
 		rawLine := strings.TrimSuffix(lines[i], "\r")
 		if rawLine == "" {
+			if pendingRow != nil && curTable != nil && len(pendingRow) < len(curTable.Fields) && len(pendingRow) > 0 {
+				pendingRow[len(pendingRow)-1] += "\n"
+				curTable.ByteLength++
+			}
 			continue
 		}
 		if sawEOF {
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityWarning,
 				Code:     "WARN_TRAILING_DATA_AFTER_EOF",
 				Line:     lineNo,
@@ -127,13 +158,15 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 
 		switch {
 		case rawLine == "%E" || strings.HasPrefix(rawLine, "%E\t"):
+			flushPendingRow()
 			sawEOF = true
 			curTable = nil
 
 		case strings.HasPrefix(rawLine, "%T\t"):
+			flushPendingRow()
 			tableName := strings.TrimSpace(strings.TrimPrefix(rawLine, "%T\t"))
 			if tableName == "" {
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_XER_EMPTY_TABLE_NAME",
 					Line:     lineNo,
@@ -158,8 +191,9 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 			}
 
 		case strings.HasPrefix(rawLine, "%F\t"):
+			flushPendingRow()
 			if curTable == nil {
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_XER_FIELDS_WITHOUT_TABLE",
 					Line:     lineNo,
@@ -182,28 +216,15 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 			}
 
 		case strings.HasPrefix(rawLine, "%R\t"):
+			flushPendingRow()
 			if curTable == nil || len(curTable.Fields) == 0 {
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_XER_ROW_BEFORE_FIELDS",
 					Line:     lineNo,
 					Message:  "%R data row found before %T/%F header",
 				})
 				continue
-			}
-			totalRows++
-			if totalRows > maxRows {
-				return nil, fmt.Errorf("%w: total row count exceeds %d", ErrTooLarge, maxRows)
-			}
-			vals := strings.Split(rawLine[3:], "\t")
-			if len(vals) != len(curTable.Fields) {
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
-					Severity: SeverityError,
-					Code:     "ERR_XER_COLUMN_MISMATCH",
-					Line:     lineNo,
-					Table:    curTable.Name,
-					Message:  fmt.Sprintf("table %s expected %d columns, got %d", curTable.Name, len(curTable.Fields), len(vals)),
-				})
 			}
 			curTable.ByteLength += len(rawLine) + 1
 			if curTable.Name == "POBS" {
@@ -213,14 +234,28 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 					continue
 				}
 			}
-			for j := range vals {
-				vals[j] = DecodeP6Cell(vals[j])
+			totalRows++
+			if totalRows > maxRows {
+				return nil, fmt.Errorf("%w: total row count exceeds %d", ErrTooLarge, maxRows)
 			}
-			curTable.Rows = append(curTable.Rows, vals)
-			doc.ingestRow(curTable.Name, lineNo, colIdx, vals)
+			pendingRow = strings.Split(rawLine[3:], "\t")
+			pendingLine = lineNo
 
 		default:
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			// Support multiline P6 %R rows containing unescaped newlines inside note/text fields
+			// before reaching all declared columns (or multiline continuations inside TASKMEMO).
+			if pendingRow != nil && curTable != nil && len(pendingRow) > 0 &&
+				(len(pendingRow) < len(curTable.Fields) || (curTable.Name == "TASKMEMO" && strings.IndexByte(rawLine, '\t') < 0)) {
+				parts := strings.Split(rawLine, "\t")
+				pendingRow[len(pendingRow)-1] += "\n" + parts[0]
+				if len(parts) > 1 {
+					pendingRow = append(pendingRow, parts[1:]...)
+				}
+				curTable.ByteLength += len(rawLine) + 1
+				continue
+			}
+			flushPendingRow()
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
 				Code:     "ERR_XER_UNEXPECTED_LINE",
 				Line:     lineNo,
@@ -228,9 +263,10 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 			})
 		}
 	}
+	flushPendingRow()
 
 	if !sawEOF {
-		doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+		doc.appendDiagnostic(Diagnostic{
 			Severity: SeverityWarning,
 			Code:     "WARN_XER_MISSING_EOF",
 			Line:     len(lines),
@@ -242,7 +278,7 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 		if opts.StripPOBS {
 			doc.Repairs = append(doc.Repairs, fmt.Sprintf("stripped %d POBS bloat rows (%d bytes)", doc.POBS.RowCount, doc.POBS.ByteSize))
 		} else {
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityWarning,
 				Code:     "WARN_POBS_BLOAT",
 				Table:    "POBS",
@@ -288,7 +324,7 @@ func colGet(colIdx map[string]int, row []string, name string) string {
 }
 
 func (d *Document) addNumDiag(line int, table, recID, field, raw string, err error) {
-	d.Diagnostics = append(d.Diagnostics, Diagnostic{
+	d.appendDiagnostic(Diagnostic{
 		Severity: SeverityError,
 		Code:     "ERR_INVALID_NUMBER",
 		Line:     line,
@@ -317,7 +353,7 @@ func (d *Document) parseDateField(line int, table, recID, field, raw string) (st
 	}
 	t, ok := ParseXERDate(raw)
 	if !ok {
-		d.Diagnostics = append(d.Diagnostics, Diagnostic{
+		d.appendDiagnostic(Diagnostic{
 			Severity: SeverityError,
 			Code:     "ERR_INVALID_DATE",
 			Line:     line,
@@ -436,6 +472,7 @@ func (d *Document) ingestRow(table string, line int, colIdx map[string]int, row 
 		le, let := d.parseDateField(line, table, tid, "late_end_date", colGet(colIdx, row, "late_end_date"))
 		as, ast := d.parseDateField(line, table, tid, "act_start_date", colGet(colIdx, row, "act_start_date"))
 		ae, aet := d.parseDateField(line, table, tid, "act_end_date", colGet(colIdx, row, "act_end_date"))
+		rs, rst := d.parseDateField(line, table, tid, "restart_date", colGet(colIdx, row, "restart_date"))
 		ts, tst := d.parseDateField(line, table, tid, "target_start_date", colGet(colIdx, row, "target_start_date"))
 		te, tet := d.parseDateField(line, table, tid, "target_end_date", colGet(colIdx, row, "target_end_date"))
 		cd, _ := d.parseDateField(line, table, tid, "cstr_date", colGet(colIdx, row, "cstr_date"))
@@ -478,6 +515,7 @@ func (d *Document) ingestRow(table string, line int, colIdx map[string]int, row 
 			LateEnd:           le,
 			ActualStart:       as,
 			ActualEnd:         ae,
+			RestartDate:       rs,
 			TargetStart:       ts,
 			TargetEnd:         te,
 			DrivingPathFlag:   strings.EqualFold(colGet(colIdx, row, "driving_path_flag"), "Y"),
@@ -491,8 +529,18 @@ func (d *Document) ingestRow(table string, line int, colIdx map[string]int, row 
 			LateEndTime:       let,
 			ActualStartTime:   ast,
 			ActualEndTime:     aet,
+			RestartTime:       rst,
 			TargetStartTime:   tst,
 			TargetEndTime:     tet,
+		})
+
+	case "TASKMEMO":
+		d.TaskMemos = append(d.TaskMemos, TaskMemo{
+			MemoID:     colGet(colIdx, row, "memo_id"),
+			TaskID:     colGet(colIdx, row, "task_id"),
+			MemoTypeID: colGet(colIdx, row, "memo_type_id"),
+			ProjID:     colGet(colIdx, row, "proj_id"),
+			Text:       colGet(colIdx, row, "task_memo"),
 		})
 
 	case "TASKPRED":

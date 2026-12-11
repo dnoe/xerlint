@@ -3,6 +3,7 @@ package redact
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -19,11 +20,12 @@ type Options struct {
 }
 
 type Summary struct {
-	StringsRedacted int `json:"strings_redacted"`
-	CostsScrubbed   int `json:"costs_scrubbed"`
-	POBSRowsRemoved int `json:"pobs_rows_removed"`
-	InputBytes      int `json:"input_bytes"`
-	OutputBytes     int `json:"output_bytes"`
+	StringsRedacted int  `json:"strings_redacted"`
+	CostsScrubbed   int  `json:"costs_scrubbed"`
+	POBSRowsRemoved int  `json:"pobs_rows_removed"`
+	InputBytes      int  `json:"input_bytes"`
+	OutputBytes     int  `json:"output_bytes"`
+	GeneratedSalt   bool `json:"generated_salt,omitempty"`
 }
 
 func tokenTag(salt, prefix, orig string) string {
@@ -34,7 +36,13 @@ func tokenTag(salt, prefix, orig string) string {
 	mac := hmac.New(sha256.New, []byte(salt))
 	_, _ = mac.Write([]byte(prefix + ":" + s))
 	sum := mac.Sum(nil)
-	return prefix + "-" + strings.ToUpper(hex.EncodeToString(sum[:3]))
+	return prefix + "-" + strings.ToUpper(hex.EncodeToString(sum[:6]))
+}
+
+func generateEphemeralSalt() string {
+	var buf [16]byte
+	_, _ = rand.Read(buf[:])
+	return hex.EncodeToString(buf[:])
 }
 
 // RedactXER deterministically anonymizes project/WBS/activity/resource/OBS/UDF names
@@ -57,11 +65,13 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 	}
 
 	salt := opts.Salt
+	genSalt := false
 	if salt == "" {
-		salt = "xerlint-default-salt"
+		salt = generateEphemeralSalt()
+		genSalt = true
 	}
 
-	sum := Summary{InputBytes: len(raw)}
+	sum := Summary{InputBytes: len(raw), GeneratedSalt: genSalt}
 	lines := strings.Split(string(trimmed), "\n")
 	var out strings.Builder
 	out.Grow(len(trimmed))
@@ -70,6 +80,8 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 	var fields []string
 	colIdx := map[string]int{}
 	skipPOBS := false
+	sawHeader := false
+	inTaskMemoRow := false
 
 	for idx, rawLine := range lines {
 		line := strings.TrimSuffix(rawLine, "\r")
@@ -77,7 +89,14 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			continue
 		}
 
-		if idx == 0 && strings.HasPrefix(line, "ERMHDR\t") {
+		if !sawHeader && strings.TrimSpace(line) == "" {
+			out.WriteString(line)
+			out.WriteByte('\n')
+			continue
+		}
+
+		if !sawHeader && strings.HasPrefix(line, "ERMHDR\t") {
+			sawHeader = true
 			parts := strings.Split(line, "\t")
 			if len(parts) > 4 && parts[4] != "" {
 				parts[4] = "anon-user"
@@ -95,11 +114,13 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			out.WriteByte('\n')
 			continue
 		}
+		sawHeader = true
 
 		if strings.HasPrefix(line, "%T\t") {
 			curTable = strings.TrimSpace(strings.TrimPrefix(line, "%T\t"))
 			fields = nil
 			colIdx = map[string]int{}
+			inTaskMemoRow = false
 			skipPOBS = opts.StripPOBS && curTable == "POBS"
 			if skipPOBS {
 				continue
@@ -110,6 +131,7 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 		}
 		if line == "%E" || strings.HasPrefix(line, "%E\t") {
 			curTable = ""
+			inTaskMemoRow = false
 			skipPOBS = false
 			out.WriteString(line)
 			out.WriteByte('\n')
@@ -123,6 +145,7 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 		}
 
 		if strings.HasPrefix(line, "%F\t") {
+			inTaskMemoRow = false
 			fields = strings.Split(line[3:], "\t")
 			colIdx = make(map[string]int, len(fields))
 			for i, f := range fields {
@@ -133,7 +156,15 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			continue
 		}
 
+		if curTable == "TASKMEMO" && inTaskMemoRow && !strings.HasPrefix(line, "%") {
+			if strings.TrimSpace(line) != "" {
+				sum.StringsRedacted++
+			}
+			continue
+		}
+
 		if strings.HasPrefix(line, "%R\t") && len(fields) > 0 {
+			inTaskMemoRow = curTable == "TASKMEMO"
 			vals := strings.Split(line[3:], "\t")
 			redactCol := func(col, prefix string) {
 				if i, ok := colIdx[col]; ok && i < len(vals) && strings.TrimSpace(vals[i]) != "" {
@@ -158,6 +189,8 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			case "PROJWBS":
 				redactCol("wbs_name", "WBS")
 				redactCol("wbs_short_name", "W")
+			case "CALENDAR":
+				redactCol("clndr_name", "CAL")
 			case "TASK":
 				redactCol("task_name", "ACT")
 			case "RSRC":
@@ -165,6 +198,20 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 				redactCol("rsrc_short_name", "RS")
 				redactCol("email_addr", "EMAIL")
 				redactCol("employee_code", "EMP")
+				redactCol("phone_num", "PHN")
+				redactCol("rsrc_title_name", "TITLE")
+				redactCol("rsrc_notes", "NOTE")
+				redactCol("user_id", "UID")
+			case "ROLES":
+				redactCol("role_short_name", "RL")
+				redactCol("role_name", "ROLE")
+				redactCol("role_descr", "ROLED")
+			case "PCATVAL":
+				redactCol("pcatval_short_name", "PC")
+				redactCol("pcatval_name", "PCAT")
+			case "RCATVAL":
+				redactCol("rcatval_short_name", "RC")
+				redactCol("rcatval_name", "RCAT")
 			case "OBS":
 				redactCol("obs_name", "OBS")
 				redactCol("obs_descr", "OBSDESC")
@@ -175,14 +222,19 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			case "ACTVTYPE":
 				redactCol("actv_code_type", "ATYPE")
 			case "ACTVCODE":
+				redactCol("short_name", "AC")
 				redactCol("actv_code_name", "ACODE")
 			case "UDFTYPE":
 				redactCol("udf_type_label", "UDFL")
 			case "UDFVALUE":
 				redactCol("udf_text", "UDF")
+				zeroCostCol("udf_number")
 			case "DOCUMENT":
 				redactCol("doc_name", "DOC")
+				redactCol("doc_short_name", "DS")
 				redactCol("author_name", "AUTH")
+				redactCol("public_loc", "PATH")
+				redactCol("private_loc", "PATH")
 			case "TASKMEMO":
 				redactCol("task_memo", "MEMO")
 			case "TASKRSRC":
@@ -195,6 +247,8 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 				zeroCostCol("cost_per_qty")
 			case "PROJCOST":
 				redactCol("cost_name", "COST")
+				redactCol("cost_descr", "COSTD")
+				redactCol("po_number", "PO")
 				redactCol("vendor_name", "VEND")
 				zeroCostCol("target_cost")
 				zeroCostCol("act_cost")

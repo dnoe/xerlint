@@ -65,18 +65,42 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 	trimmed, hadBOM := StripBOM(raw)
 	cleaned, encDiags, hadMojibake, encRepairs := ScanAndRepairEncoding(trimmed, opts.RepairMojibake)
 
+	maxBytes := opts.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxScheduleBytes
+	}
+
 	doc := &Document{
 		Dialect:     DialectMSPDI,
 		RawBytes:    len(raw),
 		HadBOM:      hadBOM,
 		HadMojibake: hadMojibake,
 		Repairs:     encRepairs,
-		Diagnostics: append([]Diagnostic{}, encDiags...),
+	}
+	for _, ed := range encDiags {
+		doc.appendDiagnostic(ed)
 	}
 
 	dec := xml.NewDecoder(bytes.NewReader(cleaned))
 	dec.Entity = map[string]string{}
 	dec.Strict = true
+	dec.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
+		switch strings.ToLower(strings.TrimSpace(charset)) {
+		case "", "utf-8", "utf8", "us-ascii", "ascii":
+			return input, nil
+		case "iso-8859-1", "latin1", "latin-1", "windows-1252", "cp1252", "ansi":
+			rawBytes, rErr := io.ReadAll(io.LimitReader(input, int64(maxBytes)+1))
+			if rErr != nil {
+				return nil, rErr
+			}
+			if len(rawBytes) > maxBytes {
+				return nil, ErrTooLarge
+			}
+			return bytes.NewReader(decodeCP1252(rawBytes)), nil
+		default:
+			return nil, fmt.Errorf("unsupported XML charset %q", charset)
+		}
+	}
 
 	var stack []string
 	var curText strings.Builder
@@ -116,7 +140,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		cstrType    string
 		cstrDate    string
 		calUID      string
-		isBaseline  bool
+		hasBase0    bool
 		preds       []mspPred
 	}
 	type mspRes struct {
@@ -137,10 +161,12 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		cost    string
 	}
 	type mspCal struct {
-		uid      string
-		name     string
-		isBase   bool
-		workdays [7]bool
+		uid           string
+		name          string
+		isBase        bool
+		workdays      [7]bool
+		holidays      map[string]bool
+		workOverrides map[string]bool
 	}
 
 	var curTask *mspTask
@@ -151,6 +177,13 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 	var curWeekday int
 	var curDayWorking bool
 	var inBaseline bool
+	var curBaseNum string
+	var curBaseStart string
+	var curBaseFinish string
+	var inException bool
+	var curExcFrom string
+	var curExcTo string
+	var curExcWorking string
 
 	var rawTasks []mspTask
 	var rawRes []mspRes
@@ -161,6 +194,14 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 	if maxRows <= 0 {
 		maxRows = MaxRows
 	}
+	totalRecords := 0
+	bumpRecords := func(kind string) error {
+		totalRecords++
+		if totalRecords > maxRows {
+			return fmt.Errorf("%w: XML %s record count exceeds %d", ErrTooLarge, kind, maxRows)
+		}
+		return nil
+	}
 
 	for {
 		tok, err := dec.Token()
@@ -169,7 +210,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		}
 		if err != nil {
 			line, _ := dec.InputPos()
-			doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
 				Code:     "ERR_XML_SYNTAX",
 				Line:     line,
@@ -182,7 +223,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		case xml.StartElement:
 			if len(stack) >= MaxXMLDepth {
 				line, _ := dec.InputPos()
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_XML_DEPTH_EXCEEDED",
 					Line:     line,
@@ -192,7 +233,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 			}
 			if len(el.Attr) > MaxXMLAttrsPerElement {
 				line, _ := dec.InputPos()
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_XML_ATTR_LIMIT",
 					Line:     line,
@@ -206,7 +247,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 			}
 			if attrBytes > MaxXMLAttrBytes {
 				line, _ := dec.InputPos()
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_XML_ATTR_LIMIT",
 					Line:     line,
@@ -231,29 +272,52 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 			}
 			switch {
 			case name == "Calendar" && parent == "Calendars":
-				curCal = &mspCal{}
+				if recErr := bumpRecords("Calendar"); recErr != nil {
+					return nil, recErr
+				}
+				curCal = &mspCal{
+					holidays:      map[string]bool{},
+					workOverrides: map[string]bool{},
+				}
 			case name == "WeekDay" && curCal != nil:
 				curWeekday = 0
 				curDayWorking = false
+			case name == "Exception" && curCal != nil:
+				inException = true
+				curExcFrom = ""
+				curExcTo = ""
+				curExcWorking = ""
 			case name == "Task" && parent == "Tasks":
-				if len(rawTasks) >= maxRows {
-					return nil, fmt.Errorf("%w: task count exceeds %d", ErrTooLarge, maxRows)
+				if recErr := bumpRecords("Task"); recErr != nil {
+					return nil, recErr
 				}
 				curTask = &mspTask{calUID: "1"}
 			case name == "Baseline" && curTask != nil:
 				inBaseline = true
+				curBaseNum = ""
+				curBaseStart = ""
+				curBaseFinish = ""
 			case name == "PredecessorLink" && curTask != nil:
+				if recErr := bumpRecords("PredecessorLink"); recErr != nil {
+					return nil, recErr
+				}
 				curPred = &mspPred{linkType: "1"}
 			case name == "Resource" && parent == "Resources":
+				if recErr := bumpRecords("Resource"); recErr != nil {
+					return nil, recErr
+				}
 				curRes = &mspRes{}
 			case name == "Assignment" && parent == "Assignments":
+				if recErr := bumpRecords("Assignment"); recErr != nil {
+					return nil, recErr
+				}
 				curAsgn = &mspAsgn{}
 			}
 
 		case xml.CharData:
 			if curText.Len()+len(el) > MaxXMLTokenSize {
 				line, _ := dec.InputPos()
-				doc.Diagnostics = append(doc.Diagnostics, Diagnostic{
+				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_XML_TOKEN_LIMIT",
 					Line:     line,
@@ -300,6 +364,35 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 					}
 				case "CurrencyCode":
 					doc.Header.Currency = val
+				}
+
+			case curCal != nil && inException:
+				switch name {
+				case "FromDate":
+					curExcFrom = val
+				case "ToDate":
+					curExcTo = val
+				case "DayWorking":
+					curExcWorking = val
+				case "Exception":
+					inException = false
+					if fromT, okF := ParseXERDate(curExcFrom); okF {
+						toT := fromT
+						if t2, okT := ParseXERDate(curExcTo); okT && !t2.Before(fromT) {
+							toT = t2
+						}
+						isWork := curExcWorking == "1" || strings.EqualFold(curExcWorking, "true")
+						startDay := time.Date(fromT.Year(), fromT.Month(), fromT.Day(), 0, 0, 0, 0, time.UTC)
+						endDay := time.Date(toT.Year(), toT.Month(), toT.Day(), 0, 0, 0, 0, time.UTC)
+						for d, steps := startDay, 0; !d.After(endDay) && steps < 366; d, steps = d.AddDate(0, 0, 1), steps+1 {
+							dt := d.Format("2006-01-02")
+							if isWork {
+								curCal.workOverrides[dt] = true
+							} else {
+								curCal.holidays[dt] = true
+							}
+						}
+					}
 				}
 
 			case curCal != nil:
@@ -352,12 +445,21 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 
 			case curTask != nil && inBaseline:
 				switch name {
+				case "Number":
+					curBaseNum = val
 				case "Start":
-					curTask.baseStart = val
+					curBaseStart = val
 				case "Finish":
-					curTask.baseFinish = val
+					curBaseFinish = val
 				case "Baseline":
 					inBaseline = false
+					if curBaseNum == "0" || (curBaseNum == "" && !curTask.hasBase0 && curTask.baseStart == "" && curTask.baseFinish == "") {
+						curTask.baseStart = curBaseStart
+						curTask.baseFinish = curBaseFinish
+						if curBaseNum == "0" {
+							curTask.hasBase0 = true
+						}
+					}
 				}
 
 			case curTask != nil:
@@ -483,6 +585,14 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 				wm[d] = minutesPerDay
 			}
 		}
+		exH := rc.holidays
+		if exH == nil {
+			exH = map[string]bool{}
+		}
+		exW := rc.workOverrides
+		if exW == nil {
+			exW = map[string]bool{}
+		}
 		doc.Calendars = append(doc.Calendars, Calendar{
 			ClndrID:           rc.uid,
 			ProjID:            proj.ProjID,
@@ -492,14 +602,15 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 			MinutesPerDay:     minutesPerDay,
 			WeekMinutes:       wm,
 			Workdays:          rc.workdays,
-			ExceptionHolidays: map[string]bool{},
-			ExceptionWorkdays: map[string]bool{},
+			ExceptionHolidays: exH,
+			ExceptionWorkdays: exW,
+			Holidays:          SortedHolidays(exH),
 		})
 	}
 
 	defaultCalID := doc.Calendars[0].ClndrID
 
-	// Materialize WBS root node.
+	// Materialize WBS root node and map MSPDI <Task><WBS> codes into hierarchy.
 	doc.WBS = append(doc.WBS, WBS{
 		WBSID:     "1",
 		ProjID:    proj.ProjID,
@@ -507,6 +618,47 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		Name:      proj.Name,
 		ProjNode:  true,
 	})
+	wbsIdxByCode := map[string]int{}
+	var ensureWBS func(code, title string) string
+	ensureWBS = func(code, title string) string {
+		code = strings.TrimSpace(code)
+		if code == "" || code == "0" {
+			return "1"
+		}
+		if idx, ok := wbsIdxByCode[code]; ok {
+			if title != "" && doc.WBS[idx].Name == code {
+				doc.WBS[idx].Name = title
+			}
+			return doc.WBS[idx].WBSID
+		}
+		parentID := "1"
+		if dot := strings.LastIndexByte(code, '.'); dot > 0 {
+			parentCode := code[:dot]
+			if parentCode != "" && parentCode != code {
+				parentID = ensureWBS(parentCode, parentCode)
+			}
+		}
+		wbsID := "WBS-" + code
+		name := title
+		if name == "" {
+			name = code
+		}
+		wbsIdxByCode[code] = len(doc.WBS)
+		doc.WBS = append(doc.WBS, WBS{
+			WBSID:       wbsID,
+			ProjID:      proj.ProjID,
+			ParentWBSID: parentID,
+			ShortName:   code,
+			Name:        name,
+		})
+		return wbsID
+	}
+	// Pre-register summary tasks so WBS titles prefer summary task names.
+	for _, rt := range rawTasks {
+		if rt.uid != "0" && rt.summary && rt.wbs != "" {
+			ensureWBS(rt.wbs, firstNonEmptyStr(rt.name, rt.wbs))
+		}
+	}
 
 	predSeq := 0
 	for _, rt := range rawTasks {
@@ -576,10 +728,11 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 			code = "MSP-" + rt.uid
 		}
 
+		wbsID := ensureWBS(rt.wbs, "")
 		doc.Tasks = append(doc.Tasks, Task{
 			TaskID:            rt.uid,
 			ProjID:            proj.ProjID,
-			WBSID:             "1",
+			WBSID:             wbsID,
 			ClndrID:           calID,
 			TaskCode:          code,
 			TaskName:          rt.name,
@@ -619,9 +772,22 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		for _, rp := range rt.preds {
 			predSeq++
 			lagMin := int64(0)
-			if rp.lagRaw != "" {
-				if tenths, err := strconv.ParseInt(rp.lagRaw, 10, 64); err == nil {
-					lagMin = tenths / 10
+			switch strings.TrimSpace(rp.lagFmt) {
+			case "19", "20", "51", "52":
+				// MSPDI percent lag formats store percentage rather than tenths-of-minute.
+				doc.appendDiagnostic(Diagnostic{
+					Severity: SeverityWarning,
+					Code:     "WARN_MSPDI_PERCENT_LAG",
+					Table:    "TASKPRED",
+					RecordID: strconv.Itoa(predSeq),
+					Field:    "lag_hr_cnt",
+					Message:  fmt.Sprintf("MSPDI PredecessorLink %s->%s uses percentage LagFormat=%s (lag=%s); lag duration treated as 0h", rp.predUID, rt.uid, rp.lagFmt, rp.lagRaw),
+				})
+			default:
+				if rp.lagRaw != "" {
+					if tenths, err := strconv.ParseInt(rp.lagRaw, 10, 64); err == nil {
+						lagMin = tenths / 10
+					}
 				}
 			}
 			doc.Predecessors = append(doc.Predecessors, Predecessor{
@@ -694,13 +860,16 @@ func normalizeMSPDate(raw string) (string, *time.Time) {
 
 func parseISO8601DurationMinutes(raw string) int64 {
 	s := strings.TrimSpace(raw)
-	if s == "" || !strings.HasPrefix(s, "PT") && !strings.HasPrefix(s, "P") {
+	if s == "" {
 		return 0
 	}
 	neg := false
 	if strings.HasPrefix(s, "-") {
 		neg = true
-		s = s[1:]
+		s = strings.TrimSpace(s[1:])
+	}
+	if !strings.HasPrefix(s, "P") {
+		return 0
 	}
 	s = strings.TrimPrefix(s, "P")
 	var days, hours, mins int64
