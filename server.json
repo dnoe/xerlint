@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.dnoe/xerlint",
+  "title": "XerLint (Primavera P6 .xer)",
+  "description": "Primavera P6 .xer linter, POBS cleaner, DCMA 14-point auditor & PII redactor MCP server.",
+  "version": "0.1.2",
+  "websiteUrl": "https://xerhook.dev",
+  "repository": {
+    "url": "https://github.com/dnoe/xerlint",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/dnoe/xerlint:0.1.2",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
