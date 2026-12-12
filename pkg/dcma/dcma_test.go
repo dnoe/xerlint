@@ -120,3 +120,84 @@ func TestZeroToleranceAndStrictDCMA14(t *testing.T) {
 		}
 	}
 }
+
+func TestTKActiveDCMA09CSMEOBMultiProjectLOEAndDesktopMSPDI(t *testing.T) {
+	// NIT-662: TK_Active early_start < DataDate passes DCMA-09; CS_MEOB is hard, CS_MEOA is soft;
+	// TT_LOE excluded from DCMA-05/11/14; external stubs & embedded baselines excluded; missedTasks <= baselineDue.
+	multi := "ERMHDR\t22.12\t2026-11-10\tProject\tadmin\tJane\tPMDB\tProject Management\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\texport_flag\tsum_base_proj_id\torig_proj_id\tlast_recalc_date\n" +
+		"%R\t10\tMAIN\tY\t20\t\t2026-11-10 08:00\n" +
+		"%R\t20\tBASE\tN\t\t10\t2026-10-01 08:00\n" +
+		"%R\t30\tEXT\tN\t\t\t2026-11-01 08:00\n" +
+		"%T\tCALENDAR\n%F\tclndr_id\tdefault_flag\tclndr_name\tproj_id\tday_hr_cnt\tclndr_data\n" +
+		"%R\t1\tY\t5d\t10\t8.0\t\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\twbs_id\tclndr_id\ttask_code\ttask_name\ttask_type\tstatus_code\ttarget_drtn_hr_cnt\tremain_drtn_hr_cnt\ttotal_float_hr_cnt\tcstr_type\tearly_start_date\tearly_end_date\tact_start_date\tact_end_date\ttarget_start_date\ttarget_end_date\tdriving_path_flag\n" +
+		"%R\t1\t10\t1\t1\tA10\tActive Work\tTT_Task\tTK_Active\t80\t40\t0\tCS_MEOA\t2026-11-02 08:00\t2026-11-16 17:00\t2026-11-02 08:00\t\t2026-11-02 08:00\t2026-11-20 17:00\tY\n" +
+		"%R\t2\t10\t1\t1\tA20\tLOE Support\tTT_LOE\tTK_Active\t160\t80\t0\tCS_MSO\t2026-11-01 08:00\t2026-12-01 17:00\t2026-11-01 08:00\t\t2026-11-01 08:00\t2026-11-05 17:00\tN\n" +
+		"%R\t3\t20\t1\t1\tB10\tBaseline Task\tTT_Task\tTK_NotStart\t80\t80\t-40\tCS_MSO\t2026-10-01 08:00\t2026-10-10 17:00\t\t\t\t\tN\n" +
+		"%R\t4\t30\t1\t1\tE10\tExternal Milestone\tTT_Mile\tTK_NotStart\t0\t0\t0\t\t2026-11-01 08:00\t2026-11-01 08:00\t\t\t\t\tN\n" +
+		"%T\tTASKPRED\n%F\ttask_pred_id\ttask_id\tpred_task_id\tproj_id\tpred_proj_id\tpred_type\tlag_hr_cnt\n" +
+		"%R\t1\t1\t4\t10\t30\tPR_FS\t0\n" +
+		"%E\n"
+
+	doc, err := xer.Parse([]byte(multi), xer.ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse multi failed: %v", err)
+	}
+	rep := Assess(doc, DefaultOptions())
+	if rep.TotalActivities != 2 || rep.DataDate != "2026-11-10 08:00" {
+		t.Fatalf("multi-project scoping leaked stub/baseline: total=%d dd=%q", rep.TotalActivities, rep.DataDate)
+	}
+	byID := map[string]Metric{}
+	for _, m := range rep.Metrics {
+		byID[m.ID] = m
+	}
+	if !byID["DCMA-05"].Pass || byID["DCMA-05"].Numerator != 0 {
+		t.Fatalf("expected CS_MEOA soft and TT_LOE CS_MSO excluded from DCMA-05, got %+v", byID["DCMA-05"])
+	}
+	if !byID["DCMA-09"].Pass {
+		t.Fatalf("expected TK_Active with early_start < DataDate & early_end >= DataDate to pass DCMA-09, got %+v", byID["DCMA-09"])
+	}
+	if byID["DCMA-11"].Applicable || byID["DCMA-14"].Applicable {
+		t.Fatalf("expected TT_LOE excluded from baseline metrics so baselineDue=0, got m11=%+v m14=%+v", byID["DCMA-11"], byID["DCMA-14"])
+	}
+
+	// Switch CS_MEOA -> CS_MEOB (Finish On or Before = hard constraint) -> DCMA-05 and DCMA-12 must fail.
+	hardMEOB := strings.Replace(multi, "CS_MEOA", "CS_MEOB", 1)
+	dHard, _ := xer.Parse([]byte(hardMEOB), xer.ParseOptions{})
+	rHard := Assess(dHard, DefaultOptions())
+	for _, m := range rHard.Metrics {
+		if (m.ID == "DCMA-05" || m.ID == "DCMA-12") && m.Pass {
+			t.Fatalf("expected CS_MEOB to be treated as hard constraint and fail %s, got %+v", m.ID, m)
+		}
+	}
+
+	// Desktop MS Project XML with Finish Milestone, CalendarUID=-1, ResourceUID=-65535 passes DCMA-01 & is not ResourceLoaded.
+	msp := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" +
+		"<Project xmlns=\"http://schemas.microsoft.com/project\">\n" +
+		"  <StartDate>2026-11-01T08:00:00</StartDate>\n" +
+		"  <StatusDate>2026-11-01T08:00:00</StatusDate>\n" +
+		"  <Calendars><Calendar><UID>1</UID><Name>Std</Name><IsBaseCalendar>1</IsBaseCalendar></Calendar></Calendars>\n" +
+		"  <Tasks>\n" +
+		"    <Task><UID>0</UID><ID>0</ID><Summary>1</Summary></Task>\n" +
+		"    <Task><UID>1</UID><ID>M1</ID><Milestone>1</Milestone><CalendarUID>-1</CalendarUID><Duration>PT0H</Duration><EarlyStart>2026-11-02T08:00:00</EarlyStart><EarlyFinish>2026-11-02T08:00:00</EarlyFinish></Task>\n" +
+		"    <Task><UID>2</UID><ID>A1</ID><CalendarUID>-1</CalendarUID><Duration>PT40H</Duration><RemainingDuration>PT40H</RemainingDuration><EarlyStart>2026-11-02T08:00:00</EarlyStart><EarlyFinish>2026-11-06T17:00:00</EarlyFinish><PredecessorLink><PredecessorUID>1</PredecessorUID><Type>1</Type></PredecessorLink></Task>\n" +
+		"    <Task><UID>3</UID><ID>M2</ID><Milestone>1</Milestone><CalendarUID>-1</CalendarUID><Duration>PT0H</Duration><EarlyStart>2026-11-06T17:00:00</EarlyStart><EarlyFinish>2026-11-06T17:00:00</EarlyFinish><PredecessorLink><PredecessorUID>2</PredecessorUID><Type>1</Type></PredecessorLink></Task>\n" +
+		"  </Tasks>\n" +
+		"  <Resources><Resource><UID>-65535</UID><Name>Unassigned</Name></Resource></Resources>\n" +
+		"  <Assignments><Assignment><UID>1</UID><TaskUID>2</TaskUID><ResourceUID>-65535</ResourceUID></Assignment></Assignments>\n" +
+		"</Project>"
+	dm, err := xer.Parse([]byte(msp), xer.ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse MSP failed: %v", err)
+	}
+	rm := Assess(dm, DefaultOptions())
+	if rm.ResourceLoaded {
+		t.Fatalf("expected ResourceLoaded=false when only -65535 unassigned present")
+	}
+	for _, m := range rm.Metrics {
+		if m.ID == "DCMA-01" && !m.Pass {
+			t.Fatalf("expected Finish Milestone desktop MSPDI XML to pass DCMA-01, got %+v", m)
+		}
+	}
+}

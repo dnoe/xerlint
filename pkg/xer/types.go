@@ -101,6 +101,8 @@ type Project struct {
 	LastRecalcDate string     `json:"last_recalc_date,omitempty"`
 	ScdEndDate     string     `json:"scd_end_date,omitempty"`
 	ExportFlag     string     `json:"export_flag,omitempty"`
+	SumBaseProjID  string     `json:"sum_base_proj_id,omitempty"`
+	OrigProjID     string     `json:"orig_proj_id,omitempty"`
 	LastRecalcTime *time.Time `json:"-"`
 	PlanStartTime  *time.Time `json:"-"`
 	PlanEndTime    *time.Time `json:"-"`
@@ -320,4 +322,61 @@ func (d *Document) HasErrors() bool {
 		}
 	}
 	return false
+}
+
+// PrimaryProjectIDs returns the set of primary (non-stub, non-baseline) project IDs in d.
+func (d *Document) PrimaryProjectIDs() map[string]bool {
+	if d == nil || len(d.Projects) == 0 {
+		return nil
+	}
+	baselineIDs := make(map[string]bool, len(d.Projects))
+	hasExportY := false
+	for _, p := range d.Projects {
+		if p.SumBaseProjID != "" {
+			baselineIDs[p.SumBaseProjID] = true
+		}
+		if p.OrigProjID != "" {
+			baselineIDs[p.ProjID] = true
+		}
+		if p.ExportFlag == "Y" || p.ExportFlag == "y" {
+			hasExportY = true
+		}
+	}
+	out := make(map[string]bool, len(d.Projects))
+	for _, p := range d.Projects {
+		if p.ProjID == "" || baselineIDs[p.ProjID] {
+			continue
+		}
+		if hasExportY {
+			if p.ExportFlag == "Y" || p.ExportFlag == "y" {
+				out[p.ProjID] = true
+			}
+		} else if p.ExportFlag != "N" && p.ExportFlag != "n" {
+			out[p.ProjID] = true
+		}
+	}
+	if len(out) == 0 {
+		for _, p := range d.Projects {
+			if p.ProjID != "" && !baselineIDs[p.ProjID] {
+				out[p.ProjID] = true
+			}
+		}
+	}
+	if len(out) == 0 {
+		for _, p := range d.Projects {
+			if p.ProjID != "" {
+				out[p.ProjID] = true
+			}
+		}
+	}
+	return out
+}
+
+// IsPrimaryProject reports whether projID belongs to the primary (non-stub, non-baseline) project scope.
+func (d *Document) IsPrimaryProject(projID string) bool {
+	primary := d.PrimaryProjectIDs()
+	if len(primary) == 0 || projID == "" {
+		return true
+	}
+	return primary[projID]
 }

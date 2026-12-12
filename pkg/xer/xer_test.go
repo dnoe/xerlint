@@ -376,3 +376,117 @@ func TestParseLargeXERNoRawTablesRetention(t *testing.T) {
 		t.Fatalf("unexpected doc fields: tasks=%d rawBytes=%d", len(doc.Tasks), doc.RawBytes)
 	}
 }
+
+func Test9ColERMHDRDesktopMSXMLAndTKActiveValidate(t *testing.T) {
+	// NIT-662: 9-column P6 ERMHDR header
+	xer9 := "ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tJane Doe\tPMDB_EAST\tProject Management\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\tlast_recalc_date\n%R\t1\tP9\t2026-11-10 08:00\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\ttask_code\ttask_name\ttask_type\tstatus_code\tearly_start_date\tearly_end_date\trestart_date\n" +
+		"%R\t1\t1\tA10\tIn Progress\tTT_Task\tTK_Active\t2026-11-02 08:00\t2026-11-16 17:00\t\n%E\n"
+	d9, err := Parse([]byte(xer9), ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse 9-col ERMHDR failed: %v", err)
+	}
+	if d9.Header.ExportUser != "Jane Doe" || d9.Header.DBName != "PMDB_EAST" || d9.Header.Currency != "USD" {
+		t.Fatalf("9-col ERMHDR mismatch: %+v", d9.Header)
+	}
+	for _, diag := range d9.Diagnostics {
+		if diag.Code == "WARN_FORECAST_BEFORE_DATA_DATE" {
+			t.Fatalf("unexpected WARN_FORECAST_BEFORE_DATA_DATE on valid TK_Active task: %+v", diag)
+		}
+	}
+
+	// TK_Active with restart_date < DataDate must still warn
+	xerBadRestart := strings.Replace(xer9, "2026-11-16 17:00\t\n", "2026-11-16 17:00\t2026-11-05 08:00\n", 1)
+	dBad, _ := Parse([]byte(xerBadRestart), ParseOptions{})
+	foundWarn := false
+	for _, diag := range dBad.Diagnostics {
+		if diag.Code == "WARN_FORECAST_BEFORE_DATA_DATE" && diag.Field == "restart_date" {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected WARN_FORECAST_BEFORE_DATA_DATE for restart_date < DataDate, got %+v", dBad.Diagnostics)
+	}
+
+	// NIT-662: MS Project Desktop XML quirks (-1 cal, -65535 rsrc, IsNull, Active=0, BaseCalendarUID, Resume, PT8.5H, P2W, ISO-8859-1, Finish Milestone)
+	if parseISO8601DurationMinutes("PT8.5H") != 510 {
+		t.Fatalf("PT8.5H = %d, want 510", parseISO8601DurationMinutes("PT8.5H"))
+	}
+	if parseISO8601DurationMinutes("P2W") != 20160 {
+		t.Fatalf("P2W = %d, want 20160", parseISO8601DurationMinutes("P2W"))
+	}
+	if parseISO8601DurationMinutes("-PT8.5H") != -510 {
+		t.Fatalf("-PT8.5H = %d, want -510", parseISO8601DurationMinutes("-PT8.5H"))
+	}
+
+	xmlBytes := append([]byte("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n"+
+		"<Project xmlns=\"http://schemas.microsoft.com/project\">\n"+
+		"  <Title>Caf"), 0xE9)
+	xmlBytes = append(xmlBytes, []byte(" Build</Title>\n"+
+		"  <CalendarUID>1</CalendarUID>\n"+
+		"  <MinutesPerDay>480</MinutesPerDay>\n"+
+		"  <Calendars>\n"+
+		"    <Calendar><UID>1</UID><Name>Std</Name><IsBaseCalendar>1</IsBaseCalendar><WeekDays>"+
+		"<WeekDay><DayType>1</DayType><DayWorking>0</DayWorking></WeekDay>"+
+		"<WeekDay><DayType>2</DayType><DayWorking>1</DayWorking></WeekDay>"+
+		"<WeekDay><DayType>3</DayType><DayWorking>1</DayWorking></WeekDay>"+
+		"<WeekDay><DayType>4</DayType><DayWorking>1</DayWorking></WeekDay>"+
+		"<WeekDay><DayType>5</DayType><DayWorking>1</DayWorking></WeekDay>"+
+		"<WeekDay><DayType>6</DayType><DayWorking>1</DayWorking></WeekDay>"+
+		"<WeekDay><DayType>7</DayType><DayWorking>0</DayWorking></WeekDay>"+
+		"</WeekDays></Calendar>\n"+
+		"    <Calendar><UID>2</UID><Name>Custom</Name><IsBaseCalendar>0</IsBaseCalendar><BaseCalendarUID>1</BaseCalendarUID></Calendar>\n"+
+		"  </Calendars>\n"+
+		"  <Tasks>\n"+
+		"    <Task><UID>0</UID><ID>0</ID><Summary>1</Summary></Task>\n"+
+		"    <Task><UID>1</UID><ID>M1</ID><Name>Start</Name><Milestone>1</Milestone><CalendarUID>-1</CalendarUID><Duration>PT0H</Duration></Task>\n"+
+		"    <Task><UID>2</UID><ID>A1</ID><Name>Work</Name><CalendarUID>2</CalendarUID><Duration>PT8.5H</Duration><RemainingDuration>PT4.5H</RemainingDuration><Resume>2026-11-10T08:00:00</Resume><PredecessorLink><PredecessorUID>1</PredecessorUID><Type>1</Type></PredecessorLink></Task>\n"+
+		"    <Task><UID>3</UID><ID>N1</ID><Name>Blank</Name><IsNull>1</IsNull></Task>\n"+
+		"    <Task><UID>4</UID><ID>I1</ID><Name>Inactive</Name><Active>0</Active><PredecessorLink><PredecessorUID>2</PredecessorUID><Type>1</Type></PredecessorLink></Task>\n"+
+		"    <Task><UID>5</UID><ID>M2</ID><Name>Finish</Name><Milestone>1</Milestone><Duration>PT0H</Duration><PredecessorLink><PredecessorUID>2</PredecessorUID><Type>1</Type></PredecessorLink></Task>\n"+
+		"  </Tasks>\n"+
+		"  <Resources>\n"+
+		"    <Resource><UID>-65535</UID><Name>Unassigned</Name></Resource>\n"+
+		"    <Resource><UID>1</UID><Name>Crew</Name><CalendarUID>-1</CalendarUID></Resource>\n"+
+		"  </Resources>\n"+
+		"  <Assignments>\n"+
+		"    <Assignment><UID>1</UID><TaskUID>2</TaskUID><ResourceUID>-65535</ResourceUID><Work>PT0H</Work></Assignment>\n"+
+		"    <Assignment><UID>2</UID><TaskUID>4</TaskUID><ResourceUID>1</ResourceUID><Work>PT8H</Work></Assignment>\n"+
+		"  </Assignments>\n"+
+		"</Project>")...)
+
+	dx, err := Parse(xmlBytes, ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse desktop MSPDI XML failed: %v", err)
+	}
+	if dx.HadMojibake {
+		t.Fatalf("declared ISO-8859-1 should not flag HadMojibake=true; diags=%+v", dx.Diagnostics)
+	}
+	if dx.HasErrors() {
+		t.Fatalf("unexpected desktop MSPDI errors: %+v", dx.Diagnostics)
+	}
+	for _, diag := range dx.Diagnostics {
+		if diag.Code == "WARN_CP1252_ENCODING" {
+			t.Fatalf("unexpected WARN_CP1252_ENCODING for declared ISO-8859-1 XML")
+		}
+	}
+	if len(dx.Tasks) != 3 {
+		t.Fatalf("expected 3 active non-null tasks (skipping UID=0, IsNull, Active=0), got %d", len(dx.Tasks))
+	}
+	if dx.Tasks[0].TaskType != "TT_Mile" || dx.Tasks[0].ClndrID != "1" {
+		t.Fatalf("expected M1=TT_Mile with default cal 1, got type=%s cal=%s", dx.Tasks[0].TaskType, dx.Tasks[0].ClndrID)
+	}
+	if dx.Tasks[1].TargetDrtnMin != 510 || dx.Tasks[1].RestartDate != "2026-11-10 08:00" {
+		t.Fatalf("expected PT8.5H=510m and Resume mapped to RestartDate, got dur=%d resume=%q", dx.Tasks[1].TargetDrtnMin, dx.Tasks[1].RestartDate)
+	}
+	if dx.Tasks[2].TaskType != "TT_FinMile" {
+		t.Fatalf("expected M2=TT_FinMile, got %s", dx.Tasks[2].TaskType)
+	}
+	if !dx.Calendars[1].Workdays[1] || dx.Calendars[1].Workdays[0] {
+		t.Fatalf("expected Custom cal 2 to inherit Mon-Fri from BaseCalendarUID=1, got %+v", dx.Calendars[1].Workdays)
+	}
+	if len(dx.Resources) != 1 || len(dx.TaskResources) != 0 {
+		t.Fatalf("expected -65535 unassigned & inactive assignments excluded, got rsrc=%d asgn=%d", len(dx.Resources), len(dx.TaskResources))
+	}
+}

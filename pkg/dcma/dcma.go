@@ -121,7 +121,7 @@ func (o Options) withDefaults() Options {
 
 func isHardConstraint(c string) bool {
 	switch c {
-	case "CS_MSO", "CS_MFO", "CS_MANDSTART", "CS_MANDFIN", "CS_MEO", "CS_MEOA", "CS_MSOB", "CS_MFOB", "CS_SNLT", "CS_FNLT":
+	case "CS_MSO", "CS_MFO", "CS_MANDSTART", "CS_MANDFIN", "CS_MEO", "CS_MSOB", "CS_MEOB", "CS_SNLT", "CS_FNLT":
 		return true
 	default:
 		return false
@@ -181,10 +181,18 @@ func Assess(doc *xer.Document, opts Options) Report {
 			defaultCal = c
 		}
 	}
+	primaryProjs := doc.PrimaryProjectIDs()
+	inScope := func(projID string) bool {
+		return len(primaryProjs) == 0 || projID == "" || primaryProjs[projID]
+	}
+
 	projMap := make(map[string]*xer.Project, len(doc.Projects))
 	var dataDate *time.Time
 	for i := range doc.Projects {
 		p := &doc.Projects[i]
+		if !inScope(p.ProjID) {
+			continue
+		}
 		projMap[p.ProjID] = p
 		if p.LastRecalcTime != nil && (dataDate == nil || p.LastRecalcTime.After(*dataDate)) {
 			t := *p.LastRecalcTime
@@ -199,23 +207,30 @@ func Assess(doc *xer.Document, opts Options) Report {
 	var leadsCount, lagsCount, fsCount, sfCount int64
 	var leadCodes, lagCodes []string
 
-	taskByID := make(map[string]xer.Task, len(doc.Tasks))
+	allTaskByID := make(map[string]xer.Task, len(doc.Tasks))
+	inScopeTaskID := make(map[string]bool, len(doc.Tasks))
 	for _, t := range doc.Tasks {
-		taskByID[t.TaskID] = t
+		allTaskByID[t.TaskID] = t
+		if inScope(t.ProjID) {
+			inScopeTaskID[t.TaskID] = true
+		}
 	}
 
 	var activeRelCount int64
 	for _, pr := range doc.Predecessors {
-		pTask, okPred := taskByID[pr.PredTaskID]
-		sTask, okSucc := taskByID[pr.TaskID]
+		pTask, okPred := allTaskByID[pr.PredTaskID]
+		sTask, okSucc := allTaskByID[pr.TaskID]
 		if !okPred || !okSucc {
 			continue
 		}
-		if pTask.TaskType == "TT_WBS" || sTask.TaskType == "TT_WBS" || isSummaryOrLOE(pTask.TaskType) || isSummaryOrLOE(sTask.TaskType) {
+		if isSummaryOrLOE(pTask.TaskType) || isSummaryOrLOE(sTask.TaskType) {
 			continue
 		}
 		hasPred[pr.TaskID] = true
 		hasSucc[pr.PredTaskID] = true
+		if !inScopeTaskID[pr.PredTaskID] || !inScopeTaskID[pr.TaskID] {
+			continue
+		}
 		if pTask.StatusCode == "TK_Complete" && sTask.StatusCode == "TK_Complete" {
 			continue
 		}
@@ -236,14 +251,19 @@ func Assess(doc *xer.Document, opts Options) Report {
 	}
 
 	rsrcAssigned := make(map[string]bool, len(doc.TaskResources))
+	primaryRsrcAssignments := 0
 	for _, tr := range doc.TaskResources {
+		if !inScopeTaskID[tr.TaskID] {
+			continue
+		}
 		rsrcAssigned[tr.TaskID] = true
+		primaryRsrcAssignments++
 	}
 
 	var incompleteNonWBS, incompleteLogicEligible, incompleteNonMilestone, incompleteNoRsrc int64
 	var openEnds, hardCstr, highFloat, negFloat, highDur, invalidDates int64
 	var missedTasks, baselineDue, baselineTotal int64
-	var completedCount, incompleteCount int64
+	var completedCount, beiCompleted, incompleteCount int64
 	var openEndCodes, hardCstrCodes, highFloatCodes, negFloatCodes, highDurCodes, invalidDateCodes, noRsrcCodes, missedCodes []string
 
 	var maxEarlyEnd *time.Time
@@ -251,13 +271,16 @@ func Assess(doc *xer.Document, opts Options) Report {
 	hasCritFloat := false
 
 	for _, t := range doc.Tasks {
-		if t.TaskType == "TT_WBS" {
+		if !inScope(t.ProjID) || t.TaskType == "TT_WBS" {
 			continue
 		}
 		rep.TotalActivities++
 		isComplete := t.StatusCode == "TK_Complete"
 		if isComplete {
 			completedCount++
+			if !isSummaryOrLOE(t.TaskType) {
+				beiCompleted++
+			}
 		} else {
 			incompleteCount++
 		}
@@ -271,17 +294,14 @@ func Assess(doc *xer.Document, opts Options) Report {
 			minPerDay = cal.MinutesPerDay
 		}
 
-		if t.TargetEndTime != nil {
+		if !isSummaryOrLOE(t.TaskType) && t.TargetEndTime != nil {
 			baselineTotal++
-			if dataDate == nil || !t.TargetEndTime.After(*dataDate) {
+			if dataDate != nil && !t.TargetEndTime.After(*dataDate) {
 				baselineDue++
-			}
-			if isComplete && t.ActualEndTime != nil && t.ActualEndTime.After(*t.TargetEndTime) {
-				missedTasks++
-				missedCodes = appendLimited(missedCodes, t.TaskCode)
-			} else if !isComplete && dataDate != nil && !t.TargetEndTime.After(*dataDate) {
-				missedTasks++
-				missedCodes = appendLimited(missedCodes, t.TaskCode)
+				if (isComplete && t.ActualEndTime != nil && t.ActualEndTime.After(*t.TargetEndTime)) || !isComplete {
+					missedTasks++
+					missedCodes = appendLimited(missedCodes, t.TaskCode)
+				}
 			}
 		}
 
@@ -290,15 +310,21 @@ func Assess(doc *xer.Document, opts Options) Report {
 			maxEarlyEnd = &et
 		}
 
-		// Invalid dates (applies to all tasks)
+		// Invalid dates (applies to all in-scope activities)
 		taskInvalidDate := false
 		if p := projMap[t.ProjID]; p != nil && p.LastRecalcTime != nil {
 			dd := *p.LastRecalcTime
 			if (t.ActualStartTime != nil && t.ActualStartTime.After(dd)) || (t.ActualEndTime != nil && t.ActualEndTime.After(dd)) {
 				taskInvalidDate = true
 			}
-			if !isComplete && ((t.EarlyStartTime != nil && t.EarlyStartTime.Before(dd)) || (t.EarlyEndTime != nil && t.EarlyEndTime.Before(dd))) {
-				taskInvalidDate = true
+			if !isComplete {
+				if t.StatusCode == "TK_Active" {
+					if (t.EarlyEndTime != nil && t.EarlyEndTime.Before(dd)) || (t.RestartTime != nil && t.RestartTime.Before(dd)) {
+						taskInvalidDate = true
+					}
+				} else if (t.EarlyStartTime != nil && t.EarlyStartTime.Before(dd)) || (t.EarlyEndTime != nil && t.EarlyEndTime.Before(dd)) {
+					taskInvalidDate = true
+				}
 			}
 		}
 		if (t.EarlyStartTime != nil && t.EarlyEndTime != nil && t.EarlyEndTime.Before(*t.EarlyStartTime)) ||
@@ -325,6 +351,11 @@ func Assess(doc *xer.Document, opts Options) Report {
 			}
 			incompleteLogicEligible++
 
+			if isHardConstraint(t.ConstraintType) || isHardConstraint(t.ConstraintType2) {
+				hardCstr++
+				hardCstrCodes = appendLimited(hardCstrCodes, t.TaskCode)
+			}
+
 			if t.HasTotalFloat {
 				if !hasCritFloat || t.TotalFloatMin < minCritFloat {
 					minCritFloat = t.TotalFloatMin
@@ -346,11 +377,6 @@ func Assess(doc *xer.Document, opts Options) Report {
 			}
 		}
 
-		if isHardConstraint(t.ConstraintType) || isHardConstraint(t.ConstraintType2) {
-			hardCstr++
-			hardCstrCodes = appendLimited(hardCstrCodes, t.TaskCode)
-		}
-
 		if !isMilestoneOrSummaryOrLOE(t.TaskType) {
 			incompleteNonMilestone++
 			if !rsrcAssigned[t.TaskID] && t.PrimaryRsrcID == "" {
@@ -360,10 +386,11 @@ func Assess(doc *xer.Document, opts Options) Report {
 		}
 	}
 
+	_ = incompleteNonWBS
 	rep.IncompleteActivities = int(incompleteCount)
 	rep.CompletedActivities = int(completedCount)
 	rep.TotalRelationships = int(activeRelCount)
-	rep.ResourceLoaded = len(doc.TaskResources) > 0
+	rep.ResourceLoaded = primaryRsrcAssignments > 0
 	rep.BaselineLoaded = baselineTotal > 0
 
 	// 1. Logic (Open Ends)
@@ -435,19 +462,19 @@ func Assess(doc *xer.Document, opts Options) Report {
 	}
 
 	// 5. Hard Constraints
-	m5Ratio := ratioBps(hardCstr, incompleteNonWBS)
+	m5Ratio := ratioBps(hardCstr, incompleteLogicEligible)
 	m5 := Metric{
 		ID:                 "DCMA-05",
 		Name:               "Hard Constraints",
 		Category:           "constraints",
-		Applicable:         incompleteNonWBS > 0,
-		Pass:               incompleteNonWBS == 0 || m5Ratio <= opts.MaxConstraintBps,
+		Applicable:         incompleteLogicEligible > 0,
+		Pass:               incompleteLogicEligible == 0 || m5Ratio <= opts.MaxConstraintBps,
 		Numerator:          hardCstr,
-		Denominator:        incompleteNonWBS,
+		Denominator:        incompleteLogicEligible,
 		RatioBps:           m5Ratio,
 		Target:             "<= " + formatBpsPct(opts.MaxConstraintBps),
 		Actual:             formatBpsPct(m5Ratio),
-		Summary:            fmt.Sprintf("%d of %d incomplete activities carry hard constraints", hardCstr, incompleteNonWBS),
+		Summary:            fmt.Sprintf("%d of %d incomplete activities carry hard constraints", hardCstr, incompleteLogicEligible),
 		OffendingTaskCodes: hardCstrCodes,
 	}
 
@@ -561,7 +588,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 	if defaultCal != nil && defaultCal.MinutesPerDay > 0 {
 		minPerDayDefault = defaultCal.MinutesPerDay
 	}
-	cptPass, cptMakespanMin, cptSlipMin, cptCritCode, cptReason := runCriticalPathTest(doc, defaultCal)
+	cptPass, cptMakespanMin, cptSlipMin, cptCritCode, cptReason := runCriticalPathTest(doc, defaultCal, primaryProjs)
 	rep.CriticalPathMinutes = cptMakespanMin
 	if hasCritFloat {
 		rep.ProjectFloatMinutes = minCritFloat
@@ -617,7 +644,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 	beiApp := baselineDue > 0
 	var beiE4 int64
 	if beiApp {
-		beiE4 = (completedCount*10000 + baselineDue/2) / baselineDue
+		beiE4 = (beiCompleted*10000 + baselineDue/2) / baselineDue
 	}
 	m14 := Metric{
 		ID:          "DCMA-14",
@@ -625,12 +652,12 @@ func Assess(doc *xer.Document, opts Options) Report {
 		Category:    "baseline",
 		Applicable:  beiApp,
 		Pass:        !beiApp || beiE4 >= opts.MinBEIE4,
-		Numerator:   completedCount,
+		Numerator:   beiCompleted,
 		Denominator: baselineDue,
 		IndexE4:     beiE4,
 		Target:      ">= " + xer.FormatScaledInt64(opts.MinBEIE4, 4),
 		Actual:      xer.FormatScaledInt64(beiE4, 4),
-		Summary:     fmt.Sprintf("BEI = %s (%d completed / %d baseline due by Data Date)", xer.FormatScaledInt64(beiE4, 4), completedCount, baselineDue),
+		Summary:     fmt.Sprintf("BEI = %s (%d completed / %d baseline due by Data Date)", xer.FormatScaledInt64(beiE4, 4), beiCompleted, baselineDue),
 	}
 
 	rep.Metrics = []Metric{m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14}
@@ -663,11 +690,14 @@ func Assess(doc *xer.Document, opts Options) Report {
 	return rep
 }
 
-func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar) (pass bool, baseMakespanMin int64, slipMin int64, critCode string, reason string) {
-	// Build DAG over incomplete non-WBS/non-LOE activities.
+func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, primaryProjs map[string]bool) (pass bool, baseMakespanMin int64, slipMin int64, critCode string, reason string) {
+	inScope := func(projID string) bool {
+		return len(primaryProjs) == 0 || projID == "" || primaryProjs[projID]
+	}
+	// Build DAG over in-scope incomplete non-WBS/non-LOE activities.
 	active := make(map[string]xer.Task)
 	for _, t := range doc.Tasks {
-		if t.TaskType == "TT_WBS" || t.TaskType == "TT_LOE" || t.StatusCode == "TK_Complete" {
+		if !inScope(t.ProjID) || t.TaskType == "TT_WBS" || t.TaskType == "TT_LOE" || t.StatusCode == "TK_Complete" {
 			continue
 		}
 		active[t.TaskID] = t

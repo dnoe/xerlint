@@ -187,14 +187,20 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 			if len(hdrParts) > 4 {
 				doc.Header.UserID = strings.TrimSpace(hdrParts[4])
 			}
-			if len(hdrParts) > 5 {
-				doc.Header.DBName = strings.TrimSpace(hdrParts[5])
-			}
-			if len(hdrParts) > 6 {
-				doc.Header.ExportUser = strings.TrimSpace(hdrParts[6])
-			}
-			if len(hdrParts) > 7 {
-				doc.Header.Currency = strings.TrimSpace(hdrParts[7])
+			if len(hdrParts) >= 9 {
+				doc.Header.ExportUser = strings.TrimSpace(hdrParts[5])
+				doc.Header.DBName = strings.TrimSpace(hdrParts[6])
+				doc.Header.Currency = strings.TrimSpace(hdrParts[8])
+			} else {
+				if len(hdrParts) > 5 {
+					doc.Header.DBName = strings.TrimSpace(hdrParts[5])
+				}
+				if len(hdrParts) > 6 {
+					doc.Header.ExportUser = strings.TrimSpace(hdrParts[6])
+				}
+				if len(hdrParts) > 7 {
+					doc.Header.Currency = strings.TrimSpace(hdrParts[7])
+				}
 			}
 			if !more {
 				break
@@ -544,6 +550,8 @@ func (d *Document) ingestRow(table string, line int, colIdx map[string]int, row 
 			LastRecalcDate: lr,
 			ScdEndDate:     se,
 			ExportFlag:     colGet(colIdx, row, "export_flag"),
+			SumBaseProjID:  colGet(colIdx, row, "sum_base_proj_id"),
+			OrigProjID:     colGet(colIdx, row, "orig_proj_id"),
 			PlanStartTime:  pst,
 			PlanEndTime:    pet,
 			LastRecalcTime: lrt,

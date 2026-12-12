@@ -156,8 +156,29 @@ func ValidateDocument(doc *Document) {
 					Message:  fmt.Sprintf("activity %s actual finish (%s) is after project Data Date (%s)", t.TaskCode, t.ActualEnd, p.LastRecalcDate),
 				})
 			}
-			if t.StatusCode != "TK_Complete" && t.EarlyStartTime != nil && t.EarlyStartTime.Before(dd) &&
-				!(t.StatusCode == "TK_Active" && t.RestartTime != nil && !t.RestartTime.Before(dd)) {
+			if t.StatusCode == "TK_Active" {
+				if t.RestartTime != nil && t.RestartTime.Before(dd) {
+					doc.appendDiagnostic(Diagnostic{
+						Severity: SeverityWarning,
+						Code:     "WARN_FORECAST_BEFORE_DATA_DATE",
+						Line:     t.Line,
+						Table:    "TASK",
+						RecordID: t.TaskID,
+						Field:    "restart_date",
+						Message:  fmt.Sprintf("active activity %s restart_date (%s) precedes Data Date (%s); schedule needs F9 reschedule", t.TaskCode, t.RestartDate, p.LastRecalcDate),
+					})
+				} else if t.EarlyEndTime != nil && t.EarlyEndTime.Before(dd) {
+					doc.appendDiagnostic(Diagnostic{
+						Severity: SeverityWarning,
+						Code:     "WARN_FORECAST_BEFORE_DATA_DATE",
+						Line:     t.Line,
+						Table:    "TASK",
+						RecordID: t.TaskID,
+						Field:    "early_end_date",
+						Message:  fmt.Sprintf("active activity %s early_end_date (%s) precedes Data Date (%s); schedule needs F9 reschedule", t.TaskCode, t.EarlyEnd, p.LastRecalcDate),
+					})
+				}
+			} else if t.StatusCode != "TK_Complete" && t.EarlyStartTime != nil && t.EarlyStartTime.Before(dd) {
 				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityWarning,
 					Code:     "WARN_FORECAST_BEFORE_DATA_DATE",
