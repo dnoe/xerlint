@@ -78,14 +78,6 @@ type Header struct {
 	RawFields  []string `json:"-"`
 }
 
-type RawTable struct {
-	Name       string     `json:"name"`
-	Line       int        `json:"line"`
-	Fields     []string   `json:"fields"`
-	Rows       [][]string `json:"rows"`
-	ByteLength int        `json:"byte_length"`
-}
-
 type POBSStats struct {
 	Present  bool `json:"present"`
 	RowCount int  `json:"row_count"`
@@ -301,7 +293,6 @@ type Document struct {
 	TaskActivityCodes []TaskActivityCode `json:"task_activity_codes,omitempty"`
 	UDFTypes          []UDFType          `json:"udf_types,omitempty"`
 	UDFValues         []UDFValue         `json:"udf_values,omitempty"`
-	RawTables         []RawTable         `json:"-"`
 	POBS              POBSStats          `json:"pobs"`
 	Diagnostics       []Diagnostic       `json:"diagnostics"`
 	diagTruncated     bool

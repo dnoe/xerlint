@@ -45,6 +45,28 @@ func Parse(raw []byte, opts ParseOptions) (*Document, error) {
 	return nil, ErrUnknownDialect
 }
 
+func isIngestedTable(name string) bool {
+	switch name {
+	case "CURRTYPE", "PROJECT", "PROJWBS", "CALENDAR",
+		"TASK", "TASKMEMO", "TASKPRED", "RSRC", "TASKRSRC",
+		"ACTVTYPE", "ACTVCODE", "TASKACTV", "UDFTYPE", "UDFVALUE":
+		return true
+	default:
+		return false
+	}
+}
+
+func appendTabSplit(dst [][]byte, b []byte) [][]byte {
+	for {
+		idx := bytes.IndexByte(b, '\t')
+		if idx < 0 {
+			return append(dst, b)
+		}
+		dst = append(dst, b[:idx])
+		b = b[idx+1:]
+	}
+}
+
 func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions) (*Document, error) {
 	cleaned, encDiags, hadMojibake, encRepairs := ScanAndRepairEncoding(trimmed, opts.RepairMojibake)
 
@@ -62,90 +84,143 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 		maxRows = MaxRows
 	}
 
-	lines := strings.Split(string(cleaned), "\n")
-	if len(lines) == 0 {
+	if len(cleaned) == 0 {
 		return nil, ErrUnknownDialect
 	}
 
-	var curTable *RawTable
-	colIdx := map[string]int{}
-	totalRows := 0
-	sawEOF := false
-	var pendingRow []string
-	var pendingLine int
+	var (
+		tableCount      int
+		curTableName    string
+		curFields       []string
+		curIngest       bool
+		colIdx          = map[string]int{}
+		totalRows       int
+		sawEOF          bool
+		pendingRow      [][]byte
+		pendingColCount int
+		pendingActive   bool
+		pendingLine     int
+		rowStrings      []string
+	)
 
 	flushPendingRow := func() {
-		if pendingRow == nil || curTable == nil {
-			pendingRow = nil
+		if !pendingActive || curTableName == "" {
+			pendingActive = false
+			pendingColCount = 0
 			return
 		}
-		vals := pendingRow
 		lineNo := pendingLine
-		pendingRow = nil
+		colCount := pendingColCount
+		pendingActive = false
+		pendingColCount = 0
 
-		if len(vals) != len(curTable.Fields) {
+		if colCount != len(curFields) {
 			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
 				Code:     "ERR_XER_COLUMN_MISMATCH",
 				Line:     lineNo,
-				Table:    curTable.Name,
-				Message:  fmt.Sprintf("table %s expected %d columns, got %d", curTable.Name, len(curTable.Fields), len(vals)),
+				Table:    curTableName,
+				Message:  fmt.Sprintf("table %s expected %d columns, got %d", curTableName, len(curFields), colCount),
 			})
 		}
-		for j := range vals {
-			vals[j] = DecodeP6Cell(vals[j])
+		if curIngest {
+			n := len(pendingRow)
+			if cap(rowStrings) < n {
+				rowStrings = make([]string, n)
+			} else {
+				rowStrings = rowStrings[:n]
+			}
+			for j := 0; j < n; j++ {
+				if len(pendingRow[j]) == 0 {
+					rowStrings[j] = ""
+				} else {
+					rowStrings[j] = DecodeP6Cell(string(pendingRow[j]))
+				}
+			}
+			doc.ingestRow(curTableName, lineNo, colIdx, rowStrings)
+			clear(pendingRow)
+			clear(rowStrings)
+			pendingRow = pendingRow[:0]
 		}
-		curTable.Rows = append(curTable.Rows, vals)
-		doc.ingestRow(curTable.Name, lineNo, colIdx, vals)
 	}
 
-	// Skip leading blank lines if any before ERMHDR.
-	startIdx := 0
-	for startIdx < len(lines) && strings.TrimSpace(strings.TrimSuffix(lines[startIdx], "\r")) == "" {
-		startIdx++
-	}
-	if startIdx >= len(lines) {
-		return nil, ErrUnknownDialect
-	}
+	rem := cleaned
+	lineIdx := 0
+	seenHeader := false
+	for {
+		var rawBytes []byte
+		more := false
+		if nl := bytes.IndexByte(rem, '\n'); nl >= 0 {
+			rawBytes = rem[:nl]
+			rem = rem[nl+1:]
+			more = true
+		} else {
+			rawBytes = rem
+			rem = nil
+		}
+		lineNo := lineIdx + 1
+		lineIdx++
+		rawLine := bytes.TrimSuffix(rawBytes, []byte{'\r'})
 
-	hdrLine := strings.TrimSuffix(lines[startIdx], "\r")
-	if !strings.HasPrefix(hdrLine, "ERMHDR") {
-		return nil, ErrUnknownDialect
-	}
-	hdrParts := strings.Split(hdrLine, "\t")
-	doc.Header.RawFields = hdrParts
-	if len(hdrParts) > 1 {
-		doc.Header.Version = strings.TrimSpace(hdrParts[1])
-	}
-	if len(hdrParts) > 2 {
-		doc.Header.ExportDate = strings.TrimSpace(hdrParts[2])
-	}
-	if len(hdrParts) > 3 {
-		doc.Header.ExportFlag = strings.TrimSpace(hdrParts[3])
-	}
-	if len(hdrParts) > 4 {
-		doc.Header.UserID = strings.TrimSpace(hdrParts[4])
-	}
-	if len(hdrParts) > 5 {
-		doc.Header.DBName = strings.TrimSpace(hdrParts[5])
-	}
-	if len(hdrParts) > 6 {
-		doc.Header.ExportUser = strings.TrimSpace(hdrParts[6])
-	}
-	if len(hdrParts) > 7 {
-		doc.Header.Currency = strings.TrimSpace(hdrParts[7])
-	}
-
-	for i := startIdx + 1; i < len(lines); i++ {
-		lineNo := i + 1
-		rawLine := strings.TrimSuffix(lines[i], "\r")
-		if rawLine == "" {
-			if pendingRow != nil && curTable != nil && len(pendingRow) < len(curTable.Fields) && len(pendingRow) > 0 {
-				pendingRow[len(pendingRow)-1] += "\n"
-				curTable.ByteLength++
+		if !seenHeader {
+			if len(bytes.TrimSpace(rawLine)) == 0 {
+				if !more {
+					return nil, ErrUnknownDialect
+				}
+				continue
+			}
+			if !bytes.HasPrefix(rawLine, []byte("ERMHDR")) {
+				return nil, ErrUnknownDialect
+			}
+			seenHeader = true
+			hdrParts := strings.Split(string(rawLine), "\t")
+			doc.Header.RawFields = hdrParts
+			if len(hdrParts) > 1 {
+				doc.Header.Version = strings.TrimSpace(hdrParts[1])
+			}
+			if len(hdrParts) > 2 {
+				doc.Header.ExportDate = strings.TrimSpace(hdrParts[2])
+			}
+			if len(hdrParts) > 3 {
+				doc.Header.ExportFlag = strings.TrimSpace(hdrParts[3])
+			}
+			if len(hdrParts) > 4 {
+				doc.Header.UserID = strings.TrimSpace(hdrParts[4])
+			}
+			if len(hdrParts) > 5 {
+				doc.Header.DBName = strings.TrimSpace(hdrParts[5])
+			}
+			if len(hdrParts) > 6 {
+				doc.Header.ExportUser = strings.TrimSpace(hdrParts[6])
+			}
+			if len(hdrParts) > 7 {
+				doc.Header.Currency = strings.TrimSpace(hdrParts[7])
+			}
+			if !more {
+				break
 			}
 			continue
 		}
+
+		if len(rawLine) == 0 {
+			if pendingActive && curTableName != "" && pendingColCount < len(curFields) && pendingColCount > 0 {
+				if curIngest && len(pendingRow) > 0 {
+					last := pendingRow[len(pendingRow)-1]
+					joined := make([]byte, len(last)+1)
+					copy(joined, last)
+					joined[len(last)] = '\n'
+					pendingRow[len(pendingRow)-1] = joined
+				}
+				if curTableName == "POBS" {
+					doc.POBS.ByteSize++
+				}
+			}
+			if !more {
+				break
+			}
+			continue
+		}
+
 		if sawEOF {
 			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityWarning,
@@ -153,18 +228,23 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 				Line:     lineNo,
 				Message:  "unexpected data after %E end-of-file marker",
 			})
+			if !more {
+				break
+			}
 			continue
 		}
 
 		switch {
-		case rawLine == "%E" || strings.HasPrefix(rawLine, "%E\t"):
+		case bytes.Equal(rawLine, []byte("%E")) || bytes.HasPrefix(rawLine, []byte("%E\t")):
 			flushPendingRow()
 			sawEOF = true
-			curTable = nil
+			curTableName = ""
+			curFields = nil
+			curIngest = false
 
-		case strings.HasPrefix(rawLine, "%T\t"):
+		case bytes.HasPrefix(rawLine, []byte("%T\t")):
 			flushPendingRow()
-			tableName := strings.TrimSpace(strings.TrimPrefix(rawLine, "%T\t"))
+			tableName := strings.TrimSpace(string(rawLine[3:]))
 			if tableName == "" {
 				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
@@ -172,65 +252,77 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 					Line:     lineNo,
 					Message:  "%T directive missing table name",
 				})
-				curTable = nil
+				curTableName = ""
+				curFields = nil
+				curIngest = false
+				if !more {
+					goto doneLoop
+				}
 				continue
 			}
-			if len(doc.RawTables) >= MaxTables {
+			if tableCount >= MaxTables {
 				return nil, fmt.Errorf("%w: table count exceeds %d", ErrTooLarge, MaxTables)
 			}
-			doc.RawTables = append(doc.RawTables, RawTable{
-				Name:       tableName,
-				Line:       lineNo,
-				ByteLength: len(rawLine) + 1,
-			})
-			curTable = &doc.RawTables[len(doc.RawTables)-1]
+			tableCount++
+			curTableName = tableName
+			curFields = nil
+			curIngest = isIngestedTable(tableName)
 			colIdx = map[string]int{}
 			if tableName == "POBS" {
 				doc.POBS.Present = true
 				doc.POBS.ByteSize += len(rawLine) + 1
 			}
 
-		case strings.HasPrefix(rawLine, "%F\t"):
+		case bytes.HasPrefix(rawLine, []byte("%F\t")):
 			flushPendingRow()
-			if curTable == nil {
+			if curTableName == "" {
 				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_XER_FIELDS_WITHOUT_TABLE",
 					Line:     lineNo,
 					Message:  "%F field header found before %T table declaration",
 				})
+				if !more {
+					goto doneLoop
+				}
 				continue
 			}
-			fields := strings.Split(rawLine[3:], "\t")
+			fields := strings.Split(string(rawLine[3:]), "\t")
 			if len(fields) > MaxCols {
-				return nil, fmt.Errorf("%w: table %s column count %d exceeds %d", ErrTooLarge, curTable.Name, len(fields), MaxCols)
+				return nil, fmt.Errorf("%w: table %s column count %d exceeds %d", ErrTooLarge, curTableName, len(fields), MaxCols)
 			}
-			curTable.Fields = fields
-			curTable.ByteLength += len(rawLine) + 1
-			if curTable.Name == "POBS" {
+			curFields = fields
+			if curTableName == "POBS" {
 				doc.POBS.ByteSize += len(rawLine) + 1
 			}
-			colIdx = make(map[string]int, len(fields))
-			for idx, f := range fields {
-				colIdx[strings.TrimSpace(f)] = idx
+			if curIngest {
+				colIdx = make(map[string]int, len(fields))
+				for idx, f := range fields {
+					colIdx[strings.TrimSpace(f)] = idx
+				}
 			}
 
-		case strings.HasPrefix(rawLine, "%R\t"):
+		case bytes.HasPrefix(rawLine, []byte("%R\t")):
 			flushPendingRow()
-			if curTable == nil || len(curTable.Fields) == 0 {
+			if curTableName == "" || len(curFields) == 0 {
 				doc.appendDiagnostic(Diagnostic{
 					Severity: SeverityError,
 					Code:     "ERR_XER_ROW_BEFORE_FIELDS",
 					Line:     lineNo,
 					Message:  "%R data row found before %T/%F header",
 				})
+				if !more {
+					goto doneLoop
+				}
 				continue
 			}
-			curTable.ByteLength += len(rawLine) + 1
-			if curTable.Name == "POBS" {
+			if curTableName == "POBS" {
 				doc.POBS.RowCount++
 				doc.POBS.ByteSize += len(rawLine) + 1
 				if opts.StripPOBS {
+					if !more {
+						goto doneLoop
+					}
 					continue
 				}
 			}
@@ -238,20 +330,50 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 			if totalRows > maxRows {
 				return nil, fmt.Errorf("%w: total row count exceeds %d", ErrTooLarge, maxRows)
 			}
-			pendingRow = strings.Split(rawLine[3:], "\t")
+			rowBody := rawLine[3:]
+			if curIngest {
+				pendingRow = appendTabSplit(pendingRow[:0], rowBody)
+				pendingColCount = len(pendingRow)
+			} else {
+				pendingColCount = bytes.Count(rowBody, []byte{'\t'}) + 1
+			}
+			pendingActive = true
 			pendingLine = lineNo
 
 		default:
 			// Support multiline P6 %R rows containing unescaped newlines inside note/text fields
 			// before reaching all declared columns (or multiline continuations inside TASKMEMO).
-			if pendingRow != nil && curTable != nil && len(pendingRow) > 0 &&
-				(len(pendingRow) < len(curTable.Fields) || (curTable.Name == "TASKMEMO" && strings.IndexByte(rawLine, '\t') < 0)) {
-				parts := strings.Split(rawLine, "\t")
-				pendingRow[len(pendingRow)-1] += "\n" + parts[0]
-				if len(parts) > 1 {
-					pendingRow = append(pendingRow, parts[1:]...)
+			if pendingActive && curTableName != "" && pendingColCount > 0 &&
+				(pendingColCount < len(curFields) || (curTableName == "TASKMEMO" && bytes.IndexByte(rawLine, '\t') < 0)) {
+				if curIngest {
+					var first, rest []byte
+					hasTab := false
+					if tabIdx := bytes.IndexByte(rawLine, '\t'); tabIdx >= 0 {
+						first = rawLine[:tabIdx]
+						rest = rawLine[tabIdx+1:]
+						hasTab = true
+					} else {
+						first = rawLine
+					}
+					last := pendingRow[len(pendingRow)-1]
+					joined := make([]byte, len(last)+1+len(first))
+					copy(joined, last)
+					joined[len(last)] = '\n'
+					copy(joined[len(last)+1:], first)
+					pendingRow[len(pendingRow)-1] = joined
+					if hasTab {
+						pendingRow = appendTabSplit(pendingRow, rest)
+					}
+					pendingColCount = len(pendingRow)
+				} else {
+					pendingColCount += bytes.Count(rawLine, []byte{'\t'})
 				}
-				curTable.ByteLength += len(rawLine) + 1
+				if curTableName == "POBS" {
+					doc.POBS.ByteSize += len(rawLine) + 1
+				}
+				if !more {
+					goto doneLoop
+				}
 				continue
 			}
 			flushPendingRow()
@@ -262,6 +384,13 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 				Message:  fmt.Sprintf("unexpected XER record prefix at line %d (expected %%T, %%F, %%R, or %%E)", lineNo),
 			})
 		}
+		if !more {
+			break
+		}
+	}
+doneLoop:
+	if !seenHeader {
+		return nil, ErrUnknownDialect
 	}
 	flushPendingRow()
 
@@ -269,7 +398,7 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 		doc.appendDiagnostic(Diagnostic{
 			Severity: SeverityWarning,
 			Code:     "WARN_XER_MISSING_EOF",
-			Line:     len(lines),
+			Line:     lineIdx,
 			Message:  "missing %E end-of-file marker; export may be truncated",
 		})
 	}

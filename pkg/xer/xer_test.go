@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 )
 
 const sampleValidXER = "ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n" +
@@ -246,5 +247,132 @@ func TestMSPDIFidelityAndXMLBounds(t *testing.T) {
 	}
 	if len(d.Diagnostics) != MaxDiagnostics || d.Diagnostics[len(d.Diagnostics)-1].Code != "WARN_DIAGNOSTICS_TRUNCATED" {
 		t.Fatalf("diagnostics cap failed: len=%d", len(d.Diagnostics))
+	}
+}
+
+func TestWorkingDaysBetweenO1AccuracyAndPerf(t *testing.T) {
+	oracle := func(c *Calendar, start, end time.Time) int64 {
+		s := time.Date(start.UTC().Year(), start.UTC().Month(), start.UTC().Day(), 0, 0, 0, 0, time.UTC)
+		e := time.Date(end.UTC().Year(), end.UTC().Month(), end.UTC().Day(), 0, 0, 0, 0, time.UTC)
+		if s.Equal(e) {
+			return 0
+		}
+		sign := int64(1)
+		if e.Before(s) {
+			s, e = e, s
+			sign = -1
+		}
+		var count int64
+		for cur := s; cur.Before(e); cur = cur.AddDate(0, 0, 1) {
+			if c.IsWorkingDay(cur) {
+				count++
+			}
+		}
+		return sign * count
+	}
+
+	monFri := [7]bool{false, true, true, true, true, true, false}
+	sixDay := [7]bool{false, true, true, true, true, true, true}
+	calExc := &Calendar{
+		Workdays: monFri,
+		ExceptionHolidays: map[string]bool{
+			"2026-11-26": true, // Thu (workday -> off)
+			"2026-11-28": true, // Sat (already off)
+			"2026-12-25": true, // Fri (overridden below -> working wins!)
+			"2027-01-01": true, // Fri (out of range for 2026 check)
+		},
+		ExceptionWorkdays: map[string]bool{
+			"2026-11-21": true, // Sat (off -> working)
+			"2026-11-23": true, // Mon (already working)
+			"2026-12-25": true, // Fri (workday override takes precedence over holiday)
+		},
+	}
+	calSix := &Calendar{Workdays: sixDay}
+
+	ranges := [][2]time.Time{
+		{time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC), time.Date(2026, 11, 20, 17, 0, 0, 0, time.UTC)},
+		{time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC), time.Date(2026, 12, 31, 17, 0, 0, 0, time.UTC)},
+		{time.Date(2026, 12, 31, 17, 0, 0, 0, time.UTC), time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC)},
+		{time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)},
+		{time.Date(1969, 12, 20, 0, 0, 0, 0, time.UTC), time.Date(1970, 1, 10, 0, 0, 0, 0, time.UTC)},
+	}
+	for _, cal := range []*Calendar{nil, calExc, calSix} {
+		for _, rg := range ranges {
+			got := cal.WorkingDaysBetween(rg[0], rg[1])
+			want := oracle(cal, rg[0], rg[1])
+			if got != want {
+				t.Fatalf("WorkingDaysBetween(%s, %s) = %d, want %d", rg[0].Format("2006-01-02"), rg[1].Format("2006-01-02"), got, want)
+			}
+		}
+	}
+
+	perfCal := &Calendar{
+		Workdays:          monFri,
+		ExceptionHolidays: make(map[string]bool, 20),
+		ExceptionWorkdays: make(map[string]bool, 5),
+	}
+	for i := 0; i < 20; i++ {
+		d := time.Date(2022, 1, 3, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i*7)
+		perfCal.ExceptionHolidays[d.Format("2006-01-02")] = true
+	}
+	for i := 0; i < 5; i++ {
+		d := time.Date(2023, 1, 7, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i*7)
+		perfCal.ExceptionWorkdays[d.Format("2006-01-02")] = true
+	}
+	s10 := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	e10 := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	want10 := oracle(perfCal, s10, e10)
+	if got10 := perfCal.WorkingDaysBetween(s10, e10); got10 != want10 {
+		t.Fatalf("10y WorkingDaysBetween = %d, want %d", got10, want10)
+	}
+	startT := time.Now()
+	const iters = 1000
+	var sink int64
+	for i := 0; i < iters; i++ {
+		sink += perfCal.WorkingDaysBetween(s10, e10)
+	}
+	elapsed := time.Since(startT)
+	if sink == 0 {
+		t.Fatal("unexpected zero sink")
+	}
+	avg := elapsed / iters
+	if avg > 10*time.Microsecond {
+		t.Fatalf("10-year WorkingDaysBetween took avg %v (>10us)", avg)
+	}
+}
+
+func BenchmarkWorkingDaysBetween10Years(b *testing.B) {
+	cal := &Calendar{
+		Workdays:          [7]bool{false, true, true, true, true, true, false},
+		ExceptionHolidays: map[string]bool{"2024-12-25": true, "2025-01-01": true, "2026-07-04": true},
+		ExceptionWorkdays: map[string]bool{"2024-12-28": true},
+	}
+	s := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	e := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = cal.WorkingDaysBetween(s, e)
+	}
+}
+
+func TestParseLargeXERNoRawTablesRetention(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n")
+	sb.WriteString("%T\tPROJECT\n%F\tproj_id\tproj_short_name\tlast_recalc_date\n%R\t1\tLRG\t2026-11-01 08:00\n")
+	sb.WriteString("%T\tOBS\n%F\tobs_id\tobs_name\tdesc\n")
+	pad := strings.Repeat("X", 200)
+	for i := 0; i < 15000; i++ {
+		fmt.Fprintf(&sb, "%%R\t%d\tOBS-%d\t%s\n", i+1, i+1, pad)
+	}
+	sb.WriteString("%T\tTASK\n%F\ttask_id\tproj_id\ttask_code\ttask_name\ttask_type\tstatus_code\ttarget_drtn_hr_cnt\tremain_drtn_hr_cnt\n")
+	sb.WriteString("%R\t1\t1\tA10\tWork\tTT_Task\tTK_NotStart\t8\t8\n%E\n")
+
+	raw := []byte(sb.String())
+	doc, err := Parse(raw, ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse large XER error: %v", err)
+	}
+	if len(doc.Tasks) != 1 || doc.RawBytes != len(raw) {
+		t.Fatalf("unexpected doc fields: tasks=%d rawBytes=%d", len(doc.Tasks), doc.RawBytes)
 	}
 }

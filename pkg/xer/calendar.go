@@ -223,27 +223,145 @@ func (c *Calendar) IsWorkingDay(t time.Time) bool {
 	return c.Workdays[int(t.UTC().Weekday())]
 }
 
-// WorkingDaysBetween counts working days in [start, end) using calendar c (Mon-Fri fallback).
+// daysFromCivil converts a Gregorian civil date (year, 1..12, 1..31) to days since 1970-01-01.
+func daysFromCivil(y, m, d int64) int64 {
+	if m <= 2 {
+		y--
+	}
+	era := y / 400
+	if y < 0 {
+		era = (y - 399) / 400
+	}
+	yoe := y - era*400 // [0, 399]
+	var mp int64
+	if m > 2 {
+		mp = m - 3
+	} else {
+		mp = m + 9
+	}
+	doy := (153*mp+2)/5 + d - 1                                   // [0, 365]
+	doe := yoe*365 + yoe/4 - yoe/100 + doy                         // [0, 146096]
+	return era*146097 + doe - 719468                               // relative to 1970-01-01
+}
+
+func utcEpochDay(t time.Time) int64 {
+	y, m, d := t.UTC().Date()
+	return daysFromCivil(int64(y), int64(m), int64(d))
+}
+
+func epochDayWeekday(day int64) int {
+	// 1970-01-01 was Thursday (4)
+	w := (day + 4) % 7
+	if w < 0 {
+		w += 7
+	}
+	return int(w)
+}
+
+func parseISODateEpochDay(s string) (int64, bool) {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return 0, false
+	}
+	var y, m, d int64
+	for i := 0; i < 4; i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		y = y*10 + int64(c-'0')
+	}
+	for i := 5; i < 7; i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		m = m*10 + int64(c-'0')
+	}
+	for i := 8; i < 10; i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d = d*10 + int64(c-'0')
+	}
+	if m < 1 || m > 12 || d < 1 || d > 31 {
+		return 0, false
+	}
+	maxD := int64(31)
+	switch m {
+	case 4, 6, 9, 11:
+		maxD = 30
+	case 2:
+		if (y%4 == 0 && y%100 != 0) || (y%400 == 0) {
+			maxD = 29
+		} else {
+			maxD = 28
+		}
+	}
+	if d > maxD {
+		return 0, false
+	}
+	return daysFromCivil(y, m, d), true
+}
+
+// WorkingDaysBetween counts working days in [start, end) using calendar c (Mon-Fri fallback) in O(1 + |exceptions|) time.
 func (c *Calendar) WorkingDaysBetween(start, end time.Time) int64 {
-	s := time.Date(start.UTC().Year(), start.UTC().Month(), start.UTC().Day(), 0, 0, 0, 0, time.UTC)
-	e := time.Date(end.UTC().Year(), end.UTC().Month(), end.UTC().Day(), 0, 0, 0, 0, time.UTC)
-	if s.Equal(e) {
+	sDay := utcEpochDay(start)
+	eDay := utcEpochDay(end)
+	if sDay == eDay {
 		return 0
 	}
 	sign := int64(1)
-	if e.Before(s) {
-		s, e = e, s
+	if eDay < sDay {
+		sDay, eDay = eDay, sDay
 		sign = -1
 	}
-	// Guard huge span (> 100 years)
-	if e.Sub(s) > 36525*24*time.Hour {
-		days := int64(e.Sub(s) / (24 * time.Hour))
-		return sign * (days * 5 / 7)
+
+	var workdays [7]bool
+	if c == nil {
+		for wd := int(time.Monday); wd <= int(time.Friday); wd++ {
+			workdays[wd] = true
+		}
+	} else {
+		workdays = c.Workdays
 	}
-	var count int64
-	for cur := s; cur.Before(e); cur = cur.AddDate(0, 0, 1) {
-		if c.IsWorkingDay(cur) {
+
+	var perWeek int64
+	for _, w := range workdays {
+		if w {
+			perWeek++
+		}
+	}
+
+	totalDays := eDay - sDay
+	fullWeeks := totalDays / 7
+	remDays := int(totalDays % 7)
+	count := fullWeeks * perWeek
+	startWD := epochDayWeekday(sDay)
+	for i := 0; i < remDays; i++ {
+		if workdays[(startWD+i)%7] {
 			count++
+		}
+	}
+
+	if c != nil {
+		for key, isWork := range c.ExceptionWorkdays {
+			if !isWork {
+				continue
+			}
+			d, ok := parseISODateEpochDay(key)
+			if ok && d >= sDay && d < eDay && !workdays[epochDayWeekday(d)] {
+				count++
+			}
+		}
+		for key, isHol := range c.ExceptionHolidays {
+			if !isHol || c.ExceptionWorkdays[key] {
+				continue
+			}
+			d, ok := parseISODateEpochDay(key)
+			if ok && d >= sDay && d < eDay && workdays[epochDayWeekday(d)] {
+				count--
+			}
 		}
 	}
 	return sign * count
