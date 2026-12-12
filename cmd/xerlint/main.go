@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -287,24 +288,75 @@ func cmdClean(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	raw, err := readInput(fs.Args(), stdin)
-	if err != nil {
-		fmt.Fprintf(stderr, "read error: %v\n", err)
-		return 2
+
+	var inReader io.Reader
+	var inFile *os.File
+	if len(fs.Args()) == 0 || fs.Args()[0] == "-" {
+		inReader = stdin
+	} else {
+		f, err := os.Open(fs.Args()[0])
+		if err != nil {
+			fmt.Fprintf(stderr, "read error: %v\n", err)
+			return 2
+		}
+		inFile = f
+		defer inFile.Close()
+		inReader = f
 	}
-	cleaned, rep, err := xer.CleanXER(raw, xer.CleanOptions{
+
+	opts := xer.CleanOptions{
 		StripPOBS:      *stripPOBS,
 		StripRiskType:  *stripRisk,
 		RepairMojibake: *repEnc,
-	})
-	if err != nil {
-		fmt.Fprintf(stderr, "clean error: %v\n", err)
-		return 1
 	}
-	if wErr := writeOutput(*outPath, cleaned, stdout); wErr != nil {
-		fmt.Fprintf(stderr, "write error: %v\n", wErr)
-		return 2
+
+	var rep xer.CleanReport
+	var cleanErr error
+	if *outPath == "" || *outPath == "-" {
+		rep, cleanErr = xer.CleanXERStream(inReader, stdout, opts)
+		if cleanErr != nil {
+			fmt.Fprintf(stderr, "clean error: %v\n", cleanErr)
+			return 1
+		}
+	} else {
+		dir := filepath.Dir(*outPath)
+		tmp, err := os.CreateTemp(dir, ".xerlint-clean-*")
+		if err != nil {
+			fmt.Fprintf(stderr, "write error: %v\n", err)
+			return 2
+		}
+		tmpPath := tmp.Name()
+		cleanup := true
+		defer func() {
+			if cleanup {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
+			}
+		}()
+
+		rep, cleanErr = xer.CleanXERStream(inReader, tmp, opts)
+		if cleanErr != nil {
+			fmt.Fprintf(stderr, "clean error: %v\n", cleanErr)
+			return 1
+		}
+		if err := tmp.Chmod(0o644); err != nil {
+			fmt.Fprintf(stderr, "write error: %v\n", err)
+			return 2
+		}
+		if err := tmp.Close(); err != nil {
+			fmt.Fprintf(stderr, "write error: %v\n", err)
+			return 2
+		}
+		if inFile != nil {
+			_ = inFile.Close()
+		}
+		if err := os.Rename(tmpPath, *outPath); err != nil {
+			fmt.Fprintf(stderr, "write error: %v\n", err)
+			return 2
+		}
+		cleanup = false
 	}
+
 	fmt.Fprintf(stderr, "Cleaned XER: %d -> %d bytes (POBS rows removed: %d, mojibake repaired: %v)\n",
 		rep.InputBytes, rep.OutputBytes, rep.POBSRowsRemoved, rep.MojibakeRepaired)
 	return 0
@@ -570,6 +622,22 @@ func readBoundedLine(r *bufio.Reader, maxLen int) (string, error) {
 	}
 }
 
+func parseMCPHeaderLine(line string) (name, val string, ok bool) {
+	colon := strings.IndexByte(line, ':')
+	if colon <= 0 {
+		return "", "", false
+	}
+	name = line[:colon]
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isToken := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !isToken {
+			return "", "", false
+		}
+	}
+	return name, strings.TrimSpace(line[colon+1:]), true
+}
+
 func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
 	for {
 		line, err := readBoundedLine(r, maxMCPMessageBytes)
@@ -583,28 +651,74 @@ func readMCPMessage(r *bufio.Reader) ([]byte, bool, error) {
 			}
 			continue
 		}
-		if len(trimmed) >= 15 && strings.EqualFold(trimmed[:15], "Content-Length:") {
-			lenStr := strings.TrimSpace(trimmed[15:])
-			n, convErr := strconv.Atoi(lenStr)
-			if convErr != nil || n < 0 || n > maxMCPMessageBytes {
-				return nil, true, fmt.Errorf("invalid Content-Length %q", lenStr)
-			}
-			for {
-				hLine, hErr := readBoundedLine(r, maxMCPHeaderBytes)
-				if strings.TrimSpace(hLine) == "" {
-					break
+		if trimmed[0] == '{' || trimmed[0] == '[' {
+			return []byte(trimmed), false, nil
+		}
+		hName, hVal, isHeader := parseMCPHeaderLine(trimmed)
+		if !isHeader {
+			return []byte(trimmed), false, nil
+		}
+
+		headerBytes := len(line)
+		if headerBytes > maxMCPHeaderBytes {
+			return nil, true, fmt.Errorf("MCP headers exceed %d byte limit", maxMCPHeaderBytes)
+		}
+		hasContentLength := false
+		contentLength := 0
+		handleHeader := func(name, val string) error {
+			if strings.EqualFold(name, "Content-Length") {
+				n, convErr := strconv.Atoi(val)
+				if convErr != nil || n < 0 || n > maxMCPMessageBytes {
+					return fmt.Errorf("invalid Content-Length %q", val)
 				}
-				if hErr != nil {
+				if hasContentLength {
+					return fmt.Errorf("conflicting Content-Length headers (%d and %d)", contentLength, n)
+				}
+				hasContentLength = true
+				contentLength = n
+			}
+			return nil
+		}
+		if hErr := handleHeader(hName, hVal); hErr != nil {
+			return nil, true, hErr
+		}
+		if err != nil {
+			return nil, true, err
+		}
+
+		for {
+			hLine, hErr := readBoundedLine(r, maxMCPHeaderBytes)
+			headerBytes += len(hLine)
+			if headerBytes > maxMCPHeaderBytes {
+				return nil, true, fmt.Errorf("MCP headers exceed %d byte limit", maxMCPHeaderBytes)
+			}
+			hTrimmed := strings.TrimSpace(hLine)
+			if hTrimmed == "" {
+				if hErr != nil && !errors.Is(hErr, io.EOF) {
 					return nil, true, hErr
 				}
+				break
 			}
-			payload := make([]byte, n)
-			if _, rErr := io.ReadFull(r, payload); rErr != nil {
-				return nil, true, rErr
+			hn, hv, ok := parseMCPHeaderLine(hTrimmed)
+			if !ok {
+				return nil, true, fmt.Errorf("malformed MCP header %q", hTrimmed)
 			}
-			return payload, true, nil
+			if cErr := handleHeader(hn, hv); cErr != nil {
+				return nil, true, cErr
+			}
+			if hErr != nil {
+				return nil, true, hErr
+			}
 		}
-		return []byte(trimmed), false, nil
+
+		if !hasContentLength {
+			return nil, true, errors.New("missing Content-Length header")
+		}
+		payload := make([]byte, contentLength)
+		if _, rErr := io.ReadFull(r, payload); rErr != nil {
+			return nil, true, rErr
+		}
+		return payload, true, nil
 	}
 }
 

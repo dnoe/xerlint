@@ -120,20 +120,29 @@ type WBS struct {
 	StatusCode  string `json:"status_code,omitempty"`
 }
 
+// ShiftInterval represents a working shift window [StartMin, EndMin) in minutes from midnight
+// (0 <= StartMin < EndMin <= 2880; EndMin > 1440 represents overnight spillover into the next day).
+type ShiftInterval struct {
+	StartMin int64
+	EndMin   int64
+}
+
 type Calendar struct {
-	ClndrID           string          `json:"clndr_id"`
-	ProjID            string          `json:"proj_id,omitempty"`
-	Name              string          `json:"name"`
-	Type              string          `json:"type,omitempty"`
-	IsDefault         bool            `json:"is_default"`
-	DayHoursE4        int64           `json:"day_hours_e4"`
-	MinutesPerDay     int64           `json:"minutes_per_day"`
-	WeekMinutes       [7]int64        `json:"week_minutes"` // 0=Sun..6=Sat
-	Workdays          [7]bool         `json:"workdays"`     // 0=Sun..6=Sat
-	ExceptionHolidays map[string]bool `json:"-"`            // YYYY-MM-DD -> non-working
-	ExceptionWorkdays map[string]bool `json:"-"`            // YYYY-MM-DD -> working override
-	Holidays          []string        `json:"holidays,omitempty"`
-	RawData           string          `json:"-"`
+	ClndrID             string                     `json:"clndr_id"`
+	ProjID              string                     `json:"proj_id,omitempty"`
+	Name                string                     `json:"name"`
+	Type                string                     `json:"type,omitempty"`
+	IsDefault           bool                       `json:"is_default"`
+	DayHoursE4          int64                      `json:"day_hours_e4"`
+	MinutesPerDay       int64                      `json:"minutes_per_day"`
+	WeekMinutes         [7]int64                   `json:"week_minutes"` // 0=Sun..6=Sat
+	Workdays            [7]bool                    `json:"workdays"`     // 0=Sun..6=Sat
+	WeekShifts          [7][]ShiftInterval         `json:"-"`
+	ExceptionHolidays   map[string]bool            `json:"-"` // YYYY-MM-DD -> non-working
+	ExceptionWorkdays   map[string]bool            `json:"-"` // YYYY-MM-DD -> working override
+	ExceptionWorkShifts map[string][]ShiftInterval `json:"-"`
+	Holidays            []string                   `json:"holidays,omitempty"`
+	RawData             string                     `json:"-"`
 }
 
 type Task struct {

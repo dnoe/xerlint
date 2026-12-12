@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/dnoe/xerlint/conformance"
+	"github.com/dnoe/xerlint/pkg/xer"
 )
 
 func TestCLISubcommandsAndMCP(t *testing.T) {
@@ -93,4 +97,59 @@ func TestMCPBoundedLineAndHTTPWarning(t *testing.T) {
 		t.Fatalf("unexpected warning for localhost/https: %q", errBuf.String())
 	}
 	_ = out
+
+	// NIT-663: HTTP-style MCP headers with Content-Type before Content-Length
+	payload := `{"jsonrpc":"2.0","id":7,"method":"ping","params":{}}`
+	framedReq := fmt.Sprintf("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", len(payload), payload)
+	gotPayload, framed, err := readMCPMessage(bufio.NewReader(strings.NewReader(framedReq)))
+	if err != nil || !framed || string(gotPayload) != payload {
+		t.Fatalf("readMCPMessage(Content-Type before Content-Length) = (%q, %v, %v), want (%q, true, nil)", gotPayload, framed, err, payload)
+	}
+
+	// Missing Content-Length rejected
+	if _, _, err := readMCPMessage(bufio.NewReader(strings.NewReader("Content-Type: application/json\r\n\r\n{}"))); err == nil {
+		t.Fatal("expected error for missing Content-Length")
+	}
+	// Conflicting Content-Length rejected
+	if _, _, err := readMCPMessage(bufio.NewReader(strings.NewReader("Content-Length: 10\r\nContent-Length: 20\r\n\r\n0123456789"))); err == nil {
+		t.Fatal("expected error for conflicting Content-Length")
+	}
+}
+
+func TestCmdCleanStreamsOver25MiBAtomicFile(t *testing.T) {
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "huge.xer")
+	outPath := filepath.Join(dir, "cleaned.xer")
+
+	f, err := os.Create(inPath)
+	if err != nil {
+		t.Fatalf("create input: %v", err)
+	}
+	bw := bufio.NewWriter(f)
+	_, _ = bw.WriteString("ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n")
+	_, _ = bw.WriteString("%T\tPOBS\n%F\tpobs_id\tpobs_name\n")
+	pad := strings.Repeat("P", 1024)
+	for i := 0; i < 26000; i++ {
+		fmt.Fprintf(bw, "%%R\t%d\t%s\n", i+1, pad)
+	}
+	_, _ = bw.WriteString("%T\tPROJECT\n%F\tproj_id\tproj_short_name\n%R\t1\tSTREAM\n%E\n")
+	_ = bw.Flush()
+	_ = f.Close()
+
+	st, err := os.Stat(inPath)
+	if err != nil || st.Size() <= xer.MaxScheduleBytes {
+		t.Fatalf("expected >25 MiB input file, got size=%d err=%v", st.Size(), err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"clean", "-o", outPath, inPath}, nil, &out, &errBuf, nil); code != 0 {
+		t.Fatalf("cmdClean >25 MiB failed (%d): %s", code, errBuf.String())
+	}
+	cleaned, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read cleaned output: %v", err)
+	}
+	if strings.Contains(string(cleaned), "%T\tPOBS") || !strings.Contains(string(cleaned), "STREAM") {
+		t.Fatalf("unexpected cleaned output (%d bytes)", len(cleaned))
+	}
 }

@@ -11,8 +11,34 @@ import (
 // and holiday/exception dates. P6 stores weekdays 1=Sunday .. 7=Saturday and exceptions as
 // Excel serial day offsets relative to 1899-12-30.
 func ParseCalendarData(raw string, dayHoursE4 int64) (weekMin [7]int64, workdays [7]bool, holidays map[string]bool, workOverrides map[string]bool) {
+	weekMin, workdays, _, holidays, workOverrides, _ = parseCalendarDataFull(raw, dayHoursE4)
+	return weekMin, workdays, holidays, workOverrides
+}
+
+func defaultShiftsForMinutes(dayMin int64) []ShiftInterval {
+	if dayMin <= 0 || dayMin == 480 {
+		return []ShiftInterval{{StartMin: 480, EndMin: 720}, {StartMin: 780, EndMin: 1020}}
+	}
+	if dayMin >= 1440 {
+		return []ShiftInterval{{StartMin: 0, EndMin: 1440}}
+	}
+	if dayMin <= 960 {
+		return []ShiftInterval{{StartMin: 480, EndMin: 480 + dayMin}}
+	}
+	return []ShiftInterval{{StartMin: 0, EndMin: dayMin}}
+}
+
+func parseCalendarDataFull(raw string, dayHoursE4 int64) (
+	weekMin [7]int64,
+	workdays [7]bool,
+	weekShifts [7][]ShiftInterval,
+	holidays map[string]bool,
+	workOverrides map[string]bool,
+	excWorkShifts map[string][]ShiftInterval,
+) {
 	holidays = make(map[string]bool)
 	workOverrides = make(map[string]bool)
+	excWorkShifts = make(map[string][]ShiftInterval)
 
 	defaultMin := HoursE4ToMinutes(dayHoursE4)
 	if defaultMin <= 0 {
@@ -20,20 +46,18 @@ func ParseCalendarData(raw string, dayHoursE4 int64) (weekMin [7]int64, workdays
 	}
 
 	if strings.TrimSpace(raw) == "" {
+		defShifts := defaultShiftsForMinutes(defaultMin)
 		// Standard Mon-Fri default
 		for wd := 1; wd <= 5; wd++ {
 			weekMin[wd] = defaultMin
 			workdays[wd] = true
+			weekShifts[wd] = defShifts
 		}
-		return weekMin, workdays, holidays, workOverrides
+		return weekMin, workdays, weekShifts, holidays, workOverrides, excWorkShifts
 	}
 
 	// Parse DaysOfWeek section: look for "(0||1(" .. "(0||7("
-	if dowIdx := strings.Index(raw, "DaysOfWeek"); dowIdx >= 0 {
-		section := raw[dowIdx:]
-		if excIdx := strings.Index(section, "Exceptions"); excIdx >= 0 {
-			section = section[:excIdx]
-		}
+	if section := extractSectionBlock(raw, "DaysOfWeek"); section != "" {
 		for p6Day := 1; p6Day <= 7; p6Day++ {
 			marker := "(0||" + strconv.Itoa(p6Day) + "("
 			pos := strings.Index(section, marker)
@@ -41,10 +65,12 @@ func ParseCalendarData(raw string, dayHoursE4 int64) (weekMin [7]int64, workdays
 				continue
 			}
 			block := extractParenBlock(section[pos:])
-			mins := sumShiftMinutes(block)
+			ivs := parseShiftIntervals(block)
+			mins := sumShiftIntervalMinutes(ivs)
 			wdIdx := p6Day - 1 // 0=Sun..6=Sat
 			weekMin[wdIdx] = mins
 			workdays[wdIdx] = mins > 0
+			weekShifts[wdIdx] = ivs
 		}
 	}
 
@@ -57,22 +83,16 @@ func ParseCalendarData(raw string, dayHoursE4 int64) (weekMin [7]int64, workdays
 		}
 	}
 	if !anyWorkday {
+		defShifts := defaultShiftsForMinutes(defaultMin)
 		for wd := 1; wd <= 5; wd++ {
 			weekMin[wd] = defaultMin
 			workdays[wd] = true
+			weekShifts[wd] = defShifts
 		}
 	}
 
 	// Parse Exceptions section: "(0||<idx>(d|<serial>)(...))"
-	if excIdx := strings.Index(raw, "Exceptions"); excIdx >= 0 {
-		start := excIdx - 4
-		if start < 0 {
-			start = 0
-		}
-		excSec := extractParenBlock(raw[start:])
-		if excSec == "" {
-			excSec = raw[excIdx:]
-		}
+	if excSec := extractSectionBlock(raw, "Exceptions"); excSec != "" {
 		// Scan for "(d|<digits>)" tokens.
 		search := excSec
 		for {
@@ -97,7 +117,13 @@ func ParseCalendarData(raw string, dayHoursE4 int64) (weekMin [7]int64, workdays
 					tail = tail[:nextD]
 				}
 				if strings.Contains(tail, "(s|") {
-					workOverrides[dt] = true
+					ivs := parseShiftIntervals(tail)
+					if len(ivs) > 0 {
+						workOverrides[dt] = true
+						excWorkShifts[dt] = ivs
+					} else {
+						holidays[dt] = true
+					}
 				} else {
 					holidays[dt] = true
 				}
@@ -106,7 +132,43 @@ func ParseCalendarData(raw string, dayHoursE4 int64) (weekMin [7]int64, workdays
 		}
 	}
 
-	return weekMin, workdays, holidays, workOverrides
+	return weekMin, workdays, weekShifts, holidays, workOverrides, excWorkShifts
+}
+
+func extractSectionBlock(raw, section string) string {
+	idx := strings.Index(raw, section)
+	if idx < 0 {
+		return ""
+	}
+	// Walk backward to the enclosing '(' of "(0||Exceptions(...)", "(0|2|Exceptions(...)", "(0|10|Exceptions(...)", etc.
+	for i := idx - 1; i >= 0; i-- {
+		if raw[i] == '(' {
+			return extractParenBlock(raw[i:])
+		}
+		if raw[i] == ')' {
+			break
+		}
+	}
+	// Bare form: e.g. "Exceptions(0||0(d|46350)())" or "Exceptions()(0||0(d|46350)())"
+	rest := raw[idx:]
+	depth := 0
+	started := false
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case '(':
+			depth++
+			started = true
+		case ')':
+			if depth == 0 {
+				return rest[:i]
+			}
+			depth--
+		}
+	}
+	if !started {
+		return ""
+	}
+	return rest
 }
 
 func extractParenBlock(s string) string {
@@ -129,8 +191,47 @@ func extractParenBlock(s string) string {
 	return s[start:]
 }
 
-func sumShiftMinutes(block string) int64 {
-	var total int64
+func makeShiftInterval(startMin, endMin int64) (ShiftInterval, bool) {
+	if startMin < 0 || startMin > 1440 || endMin < 0 || endMin > 1440 {
+		return ShiftInterval{}, false
+	}
+	if endMin > startMin {
+		return ShiftInterval{StartMin: startMin, EndMin: endMin}, true
+	}
+	if endMin < startMin {
+		return ShiftInterval{StartMin: startMin, EndMin: endMin + 1440}, true
+	}
+	if startMin == 0 {
+		return ShiftInterval{StartMin: 0, EndMin: 1440}, true
+	}
+	return ShiftInterval{}, false
+}
+
+func normalizeShiftIntervals(ivs []ShiftInterval) []ShiftInterval {
+	if len(ivs) <= 1 {
+		return ivs
+	}
+	sort.Slice(ivs, func(i, j int) bool {
+		if ivs[i].StartMin != ivs[j].StartMin {
+			return ivs[i].StartMin < ivs[j].StartMin
+		}
+		return ivs[i].EndMin < ivs[j].EndMin
+	})
+	out := ivs[:0]
+	for _, iv := range ivs {
+		if len(out) > 0 && iv.StartMin <= out[len(out)-1].EndMin {
+			if iv.EndMin > out[len(out)-1].EndMin {
+				out[len(out)-1].EndMin = iv.EndMin
+			}
+		} else {
+			out = append(out, iv)
+		}
+	}
+	return out
+}
+
+func parseShiftIntervals(block string) []ShiftInterval {
+	var ivs []ShiftInterval
 	search := block
 	for {
 		si := strings.Index(search, "(s|")
@@ -150,8 +251,10 @@ func sumShiftMinutes(block string) int64 {
 				finishStr = finishStr[:extra]
 			}
 			endMin, ok2 := parseHHMM(finishStr)
-			if ok1 && ok2 && endMin > startMin {
-				total += endMin - startMin
+			if ok1 && ok2 {
+				if iv, ok := makeShiftInterval(startMin, endMin); ok {
+					ivs = append(ivs, iv)
+				}
 			}
 			search = rest[sEnd+1:]
 			continue
@@ -159,13 +262,16 @@ func sumShiftMinutes(block string) int64 {
 		startMin, ok1 := parseHHMM(inner)
 		afterS := rest[sEnd+1:]
 		fi := strings.Index(afterS, "(f|")
-		if fi >= 0 {
+		nextS := strings.Index(afterS, "(s|")
+		if fi >= 0 && (nextS < 0 || fi < nextS) {
 			fRest := afterS[fi+3:]
 			fEnd := strings.IndexByte(fRest, ')')
 			if fEnd >= 0 {
 				endMin, ok2 := parseHHMM(fRest[:fEnd])
-				if ok1 && ok2 && endMin > startMin {
-					total += endMin - startMin
+				if ok1 && ok2 {
+					if iv, ok := makeShiftInterval(startMin, endMin); ok {
+						ivs = append(ivs, iv)
+					}
 				}
 				search = fRest[fEnd+1:]
 				continue
@@ -173,7 +279,22 @@ func sumShiftMinutes(block string) int64 {
 		}
 		search = afterS
 	}
+	return normalizeShiftIntervals(ivs)
+}
+
+func sumShiftIntervalMinutes(ivs []ShiftInterval) int64 {
+	var total int64
+	for _, iv := range ivs {
+		total += iv.EndMin - iv.StartMin
+	}
+	if total > 1440 {
+		total = 1440
+	}
 	return total
+}
+
+func sumShiftMinutes(block string) int64 {
+	return sumShiftIntervalMinutes(parseShiftIntervals(block))
 }
 
 func parseHHMM(s string) (int64, bool) {
@@ -184,7 +305,7 @@ func parseHHMM(s string) (int64, bool) {
 	}
 	h, err1 := strconv.ParseInt(parts[0], 10, 64)
 	m, err2 := strconv.ParseInt(parts[1], 10, 64)
-	if err1 != nil || err2 != nil || h < 0 || h > 24 || m < 0 || m > 59 {
+	if err1 != nil || err2 != nil || h < 0 || h > 24 || m < 0 || m > 59 || (h == 24 && m > 0) {
 		return 0, false
 	}
 	return h*60 + m, true
@@ -304,65 +425,251 @@ func parseISODateEpochDay(s string) (int64, bool) {
 	return daysFromCivil(y, m, d), true
 }
 
-// WorkingDaysBetween counts working days in [start, end) using calendar c (Mon-Fri fallback) in O(1 + |exceptions|) time.
-func (c *Calendar) WorkingDaysBetween(start, end time.Time) int64 {
-	sDay := utcEpochDay(start)
-	eDay := utcEpochDay(end)
-	if sDay == eDay {
+func floorDiv(a, b int64) int64 {
+	q := a / b
+	r := a % b
+	if r != 0 && ((r < 0) != (b < 0)) {
+		q--
+	}
+	return q
+}
+
+func civilFromDays(z int64) (y, m, d int64) {
+	z += 719468
+	era := z / 146097
+	if z < 0 {
+		era = (z - 146096) / 146097
+	}
+	doe := z - era*146097                                  // [0, 146096]
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365 // [0, 399]
+	y = yoe + era*400
+	doy := doe - (365*yoe + yoe/4 - yoe/100) // [0, 365]
+	mp := (5*doy + 2) / 153                  // [0, 11]
+	d = doy - (153*mp+2)/5 + 1               // [1, 31]
+	if mp < 10 {
+		m = mp + 3
+	} else {
+		m = mp - 9
+	}
+	if m <= 2 {
+		y++
+	}
+	return y, m, d
+}
+
+func formatEpochDayISO(day int64) string {
+	y, m, d := civilFromDays(day)
+	if y < 0 || y > 9999 {
+		return time.Unix(day*86400, 0).UTC().Format("2006-01-02")
+	}
+	var buf [10]byte
+	buf[0] = byte('0' + (y/1000)%10)
+	buf[1] = byte('0' + (y/100)%10)
+	buf[2] = byte('0' + (y/10)%10)
+	buf[3] = byte('0' + y%10)
+	buf[4] = '-'
+	buf[5] = byte('0' + m/10)
+	buf[6] = byte('0' + m%10)
+	buf[7] = '-'
+	buf[8] = byte('0' + d/10)
+	buf[9] = byte('0' + d%10)
+	return string(buf[:])
+}
+
+func sumRawIntervalMinutes(ivs []ShiftInterval) int64 {
+	var total int64
+	for _, iv := range ivs {
+		if iv.EndMin > iv.StartMin {
+			total += iv.EndMin - iv.StartMin
+		}
+	}
+	return total
+}
+
+func intersectShifts(d int64, shifts []ShiftInterval, loAbs, hiAbs int64) int64 {
+	if len(shifts) == 0 || hiAbs <= loAbs {
+		return 0
+	}
+	base := d * 1440
+	var total int64
+	for _, iv := range shifts {
+		a := base + iv.StartMin
+		b := base + iv.EndMin
+		if a < loAbs {
+			a = loAbs
+		}
+		if b > hiAbs {
+			b = hiAbs
+		}
+		if b > a {
+			total += b - a
+		}
+	}
+	return total
+}
+
+func (c *Calendar) weekdayShifts(wd int) []ShiftInterval {
+	if c == nil {
+		if wd >= int(time.Monday) && wd <= int(time.Friday) {
+			return defaultShiftsForMinutes(480)
+		}
+		return nil
+	}
+	if !c.Workdays[wd] {
+		return nil
+	}
+	if len(c.WeekShifts[wd]) > 0 {
+		return c.WeekShifts[wd]
+	}
+	dayMin := c.WeekMinutes[wd]
+	if dayMin <= 0 {
+		dayMin = c.MinutesPerDay
+	}
+	if dayMin <= 0 {
+		dayMin = 480
+	}
+	return defaultShiftsForMinutes(dayMin)
+}
+
+func (c *Calendar) exceptionDayShifts(key string) []ShiftInterval {
+	if len(c.ExceptionWorkShifts[key]) > 0 {
+		return c.ExceptionWorkShifts[key]
+	}
+	dayMin := c.MinutesPerDay
+	if dayMin <= 0 {
+		dayMin = 480
+	}
+	return defaultShiftsForMinutes(dayMin)
+}
+
+func (c *Calendar) shiftsForEpochDay(d int64, weekShifts [7][]ShiftInterval, hasExceptions bool) []ShiftInterval {
+	if hasExceptions {
+		key := formatEpochDayISO(d)
+		if c.ExceptionWorkdays[key] {
+			return c.exceptionDayShifts(key)
+		}
+		if c.ExceptionHolidays[key] {
+			return nil
+		}
+	}
+	return weekShifts[epochDayWeekday(d)]
+}
+
+func (c *Calendar) nominalMinutesPerDay() int64 {
+	if c == nil {
+		return 480
+	}
+	if c.MinutesPerDay > 0 {
+		return c.MinutesPerDay
+	}
+	var sum, cnt int64
+	for _, m := range c.WeekMinutes {
+		if m > 0 {
+			sum += m
+			cnt++
+		}
+	}
+	if cnt > 0 {
+		return sum / cnt
+	}
+	return 480
+}
+
+// WorkingMinutesBetween computes exact shift-minute intersection in [start, end)
+// in O(1 + |exceptions|) time using strictly int64 arithmetic, including overnight spillover.
+func (c *Calendar) WorkingMinutesBetween(start, end time.Time) int64 {
+	sU := start.UTC()
+	eU := end.UTC()
+	sAbsMin := utcEpochDay(sU)*1440 + int64(sU.Hour()*60+sU.Minute())
+	eAbsMin := utcEpochDay(eU)*1440 + int64(eU.Hour()*60+eU.Minute())
+	if sAbsMin == eAbsMin {
 		return 0
 	}
 	sign := int64(1)
-	if eDay < sDay {
-		sDay, eDay = eDay, sDay
+	if eAbsMin < sAbsMin {
+		sAbsMin, eAbsMin = eAbsMin, sAbsMin
 		sign = -1
 	}
 
-	var workdays [7]bool
-	if c == nil {
-		for wd := int(time.Monday); wd <= int(time.Friday); wd++ {
-			workdays[wd] = true
-		}
-	} else {
-		workdays = c.Workdays
-	}
-
+	var weekShifts [7][]ShiftInterval
+	var weekDayMin [7]int64
 	var perWeek int64
-	for _, w := range workdays {
-		if w {
-			perWeek++
+	for wd := 0; wd < 7; wd++ {
+		ivs := c.weekdayShifts(wd)
+		weekShifts[wd] = ivs
+		m := sumRawIntervalMinutes(ivs)
+		weekDayMin[wd] = m
+		perWeek += m
+	}
+	hasExceptions := c != nil && (len(c.ExceptionWorkdays) > 0 || len(c.ExceptionHolidays) > 0)
+
+	sDay := floorDiv(sAbsMin, 1440)
+	lastDay := floorDiv(eAbsMin-1, 1440)
+
+	if lastDay-sDay <= 2 {
+		var total int64
+		for d := sDay - 1; d <= lastDay; d++ {
+			total += intersectShifts(d, c.shiftsForEpochDay(d, weekShifts, hasExceptions), sAbsMin, eAbsMin)
+		}
+		return sign * total
+	}
+
+	var total int64
+	// 4 boundary days: sDay-1 (overnight spillover into sDay), sDay, lastDay-1 (spillover into lastDay), lastDay.
+	total += intersectShifts(sDay-1, c.shiftsForEpochDay(sDay-1, weekShifts, hasExceptions), sAbsMin, eAbsMin)
+	total += intersectShifts(sDay, c.shiftsForEpochDay(sDay, weekShifts, hasExceptions), sAbsMin, eAbsMin)
+	total += intersectShifts(lastDay-1, c.shiftsForEpochDay(lastDay-1, weekShifts, hasExceptions), sAbsMin, eAbsMin)
+	total += intersectShifts(lastDay, c.shiftsForEpochDay(lastDay, weekShifts, hasExceptions), sAbsMin, eAbsMin)
+
+	// Interior days [sDay+1, lastDay-1) lie strictly inside [sAbsMin, eAbsMin) even with max 1440m overnight spillover.
+	interiorStart := sDay + 1
+	interiorEnd := lastDay - 1
+	interiorDays := interiorEnd - interiorStart
+	if interiorDays > 0 {
+		fullWeeks := interiorDays / 7
+		remDays := int(interiorDays % 7)
+		total += fullWeeks * perWeek
+		startWD := epochDayWeekday(interiorStart)
+		for i := 0; i < remDays; i++ {
+			total += weekDayMin[(startWD+i)%7]
+		}
+		if hasExceptions {
+			for key, isWork := range c.ExceptionWorkdays {
+				if !isWork {
+					continue
+				}
+				d, ok := parseISODateEpochDay(key)
+				if ok && d >= interiorStart && d < interiorEnd {
+					total += sumRawIntervalMinutes(c.exceptionDayShifts(key)) - weekDayMin[epochDayWeekday(d)]
+				}
+			}
+			for key, isHol := range c.ExceptionHolidays {
+				if !isHol || c.ExceptionWorkdays[key] {
+					continue
+				}
+				d, ok := parseISODateEpochDay(key)
+				if ok && d >= interiorStart && d < interiorEnd {
+					total -= weekDayMin[epochDayWeekday(d)]
+				}
+			}
 		}
 	}
 
-	totalDays := eDay - sDay
-	fullWeeks := totalDays / 7
-	remDays := int(totalDays % 7)
-	count := fullWeeks * perWeek
-	startWD := epochDayWeekday(sDay)
-	for i := 0; i < remDays; i++ {
-		if workdays[(startWD+i)%7] {
-			count++
-		}
-	}
+	return sign * total
+}
 
-	if c != nil {
-		for key, isWork := range c.ExceptionWorkdays {
-			if !isWork {
-				continue
-			}
-			d, ok := parseISODateEpochDay(key)
-			if ok && d >= sDay && d < eDay && !workdays[epochDayWeekday(d)] {
-				count++
-			}
-		}
-		for key, isHol := range c.ExceptionHolidays {
-			if !isHol || c.ExceptionWorkdays[key] {
-				continue
-			}
-			d, ok := parseISODateEpochDay(key)
-			if ok && d >= sDay && d < eDay && workdays[epochDayWeekday(d)] {
-				count--
-			}
-		}
+// WorkingDaysBetween counts working days in [start, end) by dividing WorkingMinutesBetween
+// by nominal minutes per day using symmetric half-up int64 rounding in O(1 + |exceptions|) time.
+func (c *Calendar) WorkingDaysBetween(start, end time.Time) int64 {
+	mins := c.WorkingMinutesBetween(start, end)
+	if mins == 0 {
+		return 0
 	}
-	return sign * count
+	dayMin := c.nominalMinutesPerDay()
+	sign := int64(1)
+	if mins < 0 {
+		sign = -1
+		mins = -mins
+	}
+	return sign * ((mins + dayMin/2) / dayMin)
 }

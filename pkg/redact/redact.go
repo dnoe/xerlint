@@ -45,6 +45,13 @@ func generateEphemeralSalt() string {
 	return hex.EncodeToString(buf[:])
 }
 
+func isUnknownDirective(line string) bool {
+	if len(line) < 2 || line[0] != '%' || line[1] < 'A' || line[1] > 'Z' {
+		return false
+	}
+	return len(line) == 2 || line[2] == '\t'
+}
+
 // RedactXER deterministically anonymizes project/WBS/activity/resource/OBS/UDF names
 // and optionally zeroes cost columns while keeping all IDs, foreign keys, logic,
 // calendars, durations, dates, and floats 100% invariant for DCMA analysis.
@@ -81,7 +88,110 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 	colIdx := map[string]int{}
 	skipPOBS := false
 	sawHeader := false
-	inTaskMemoRow := false
+	var pendingVals []string
+	pendingActive := false
+
+	flushPendingRow := func() {
+		if !pendingActive {
+			return
+		}
+		vals := pendingVals
+		pendingVals = nil
+		pendingActive = false
+
+		redactCol := func(col, prefix string) {
+			if i, ok := colIdx[col]; ok && i < len(vals) && strings.TrimSpace(vals[i]) != "" {
+				vals[i] = tokenTag(salt, prefix, vals[i])
+				sum.StringsRedacted++
+			}
+		}
+		zeroCostCol := func(col string) {
+			if !opts.ScrubCosts {
+				return
+			}
+			if i, ok := colIdx[col]; ok && i < len(vals) && strings.TrimSpace(vals[i]) != "" {
+				vals[i] = "0"
+				sum.CostsScrubbed++
+			}
+		}
+
+		switch curTable {
+		case "PROJECT":
+			redactCol("proj_short_name", "PRJ")
+			redactCol("proj_url", "URL")
+		case "PROJWBS":
+			redactCol("wbs_name", "WBS")
+			redactCol("wbs_short_name", "W")
+		case "CALENDAR":
+			redactCol("clndr_name", "CAL")
+		case "TASK":
+			redactCol("task_name", "ACT")
+		case "RSRC":
+			redactCol("rsrc_name", "RSRC")
+			redactCol("rsrc_short_name", "RS")
+			redactCol("email_addr", "EMAIL")
+			redactCol("employee_code", "EMP")
+			redactCol("phone_num", "PHN")
+			redactCol("rsrc_title_name", "TITLE")
+			redactCol("rsrc_notes", "NOTE")
+			redactCol("user_id", "UID")
+		case "ROLES":
+			redactCol("role_short_name", "RL")
+			redactCol("role_name", "ROLE")
+			redactCol("role_descr", "ROLED")
+		case "PCATVAL":
+			redactCol("pcatval_short_name", "PC")
+			redactCol("pcatval_name", "PCAT")
+		case "RCATVAL":
+			redactCol("rcatval_short_name", "RC")
+			redactCol("rcatval_name", "RCAT")
+		case "OBS":
+			redactCol("obs_name", "OBS")
+			redactCol("obs_descr", "OBSDESC")
+		case "ACCOUNT":
+			redactCol("acct_name", "ACCT")
+			redactCol("acct_short_name", "AC")
+			redactCol("acct_descr", "ACCTD")
+		case "ACTVTYPE":
+			redactCol("actv_code_type", "ATYPE")
+		case "ACTVCODE":
+			redactCol("short_name", "AC")
+			redactCol("actv_code_name", "ACODE")
+		case "UDFTYPE":
+			redactCol("udf_type_label", "UDFL")
+		case "UDFVALUE":
+			redactCol("udf_text", "UDF")
+			zeroCostCol("udf_number")
+		case "DOCUMENT":
+			redactCol("doc_name", "DOC")
+			redactCol("doc_short_name", "DS")
+			redactCol("author_name", "AUTH")
+			redactCol("public_loc", "PATH")
+			redactCol("private_loc", "PATH")
+		case "TASKMEMO":
+			redactCol("task_memo", "MEMO")
+		case "TASKRSRC":
+			zeroCostCol("target_cost")
+			zeroCostCol("remain_cost")
+			zeroCostCol("act_reg_cost")
+			zeroCostCol("act_ot_cost")
+			zeroCostCol("cost_per_qty")
+		case "RSRCRATE":
+			zeroCostCol("cost_per_qty")
+		case "PROJCOST":
+			redactCol("cost_name", "COST")
+			redactCol("cost_descr", "COSTD")
+			redactCol("po_number", "PO")
+			redactCol("vendor_name", "VEND")
+			zeroCostCol("target_cost")
+			zeroCostCol("act_cost")
+			zeroCostCol("remain_cost")
+		}
+
+		out.WriteString("%R\t")
+		out.WriteString(strings.Join(vals, "\t"))
+		out.WriteByte('\n')
+	}
 
 	for idx, rawLine := range lines {
 		line := strings.TrimSuffix(rawLine, "\r")
@@ -117,10 +227,10 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 		sawHeader = true
 
 		if strings.HasPrefix(line, "%T\t") {
+			flushPendingRow()
 			curTable = strings.TrimSpace(strings.TrimPrefix(line, "%T\t"))
 			fields = nil
 			colIdx = map[string]int{}
-			inTaskMemoRow = false
 			skipPOBS = opts.StripPOBS && curTable == "POBS"
 			if skipPOBS {
 				continue
@@ -130,8 +240,10 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			continue
 		}
 		if line == "%E" || strings.HasPrefix(line, "%E\t") {
+			flushPendingRow()
 			curTable = ""
-			inTaskMemoRow = false
+			fields = nil
+			colIdx = map[string]int{}
 			skipPOBS = false
 			out.WriteString(line)
 			out.WriteByte('\n')
@@ -145,7 +257,7 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 		}
 
 		if strings.HasPrefix(line, "%F\t") {
-			inTaskMemoRow = false
+			flushPendingRow()
 			fields = strings.Split(line[3:], "\t")
 			colIdx = make(map[string]int, len(fields))
 			for i, f := range fields {
@@ -156,114 +268,38 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			continue
 		}
 
-		if curTable == "TASKMEMO" && inTaskMemoRow && !strings.HasPrefix(line, "%") {
-			if strings.TrimSpace(line) != "" {
-				sum.StringsRedacted++
-			}
-			continue
-		}
-
 		if strings.HasPrefix(line, "%R\t") && len(fields) > 0 {
-			inTaskMemoRow = curTable == "TASKMEMO"
-			vals := strings.Split(line[3:], "\t")
-			redactCol := func(col, prefix string) {
-				if i, ok := colIdx[col]; ok && i < len(vals) && strings.TrimSpace(vals[i]) != "" {
-					vals[i] = tokenTag(salt, prefix, vals[i])
-					sum.StringsRedacted++
-				}
-			}
-			zeroCostCol := func(col string) {
-				if !opts.ScrubCosts {
-					return
-				}
-				if i, ok := colIdx[col]; ok && i < len(vals) && strings.TrimSpace(vals[i]) != "" {
-					vals[i] = "0"
-					sum.CostsScrubbed++
-				}
-			}
-
-			switch curTable {
-			case "PROJECT":
-				redactCol("proj_short_name", "PRJ")
-				redactCol("proj_url", "URL")
-			case "PROJWBS":
-				redactCol("wbs_name", "WBS")
-				redactCol("wbs_short_name", "W")
-			case "CALENDAR":
-				redactCol("clndr_name", "CAL")
-			case "TASK":
-				redactCol("task_name", "ACT")
-			case "RSRC":
-				redactCol("rsrc_name", "RSRC")
-				redactCol("rsrc_short_name", "RS")
-				redactCol("email_addr", "EMAIL")
-				redactCol("employee_code", "EMP")
-				redactCol("phone_num", "PHN")
-				redactCol("rsrc_title_name", "TITLE")
-				redactCol("rsrc_notes", "NOTE")
-				redactCol("user_id", "UID")
-			case "ROLES":
-				redactCol("role_short_name", "RL")
-				redactCol("role_name", "ROLE")
-				redactCol("role_descr", "ROLED")
-			case "PCATVAL":
-				redactCol("pcatval_short_name", "PC")
-				redactCol("pcatval_name", "PCAT")
-			case "RCATVAL":
-				redactCol("rcatval_short_name", "RC")
-				redactCol("rcatval_name", "RCAT")
-			case "OBS":
-				redactCol("obs_name", "OBS")
-				redactCol("obs_descr", "OBSDESC")
-			case "ACCOUNT":
-				redactCol("acct_name", "ACCT")
-				redactCol("acct_short_name", "AC")
-				redactCol("acct_descr", "ACCTD")
-			case "ACTVTYPE":
-				redactCol("actv_code_type", "ATYPE")
-			case "ACTVCODE":
-				redactCol("short_name", "AC")
-				redactCol("actv_code_name", "ACODE")
-			case "UDFTYPE":
-				redactCol("udf_type_label", "UDFL")
-			case "UDFVALUE":
-				redactCol("udf_text", "UDF")
-				zeroCostCol("udf_number")
-			case "DOCUMENT":
-				redactCol("doc_name", "DOC")
-				redactCol("doc_short_name", "DS")
-				redactCol("author_name", "AUTH")
-				redactCol("public_loc", "PATH")
-				redactCol("private_loc", "PATH")
-			case "TASKMEMO":
-				redactCol("task_memo", "MEMO")
-			case "TASKRSRC":
-				zeroCostCol("target_cost")
-				zeroCostCol("remain_cost")
-				zeroCostCol("act_reg_cost")
-				zeroCostCol("act_ot_cost")
-				zeroCostCol("cost_per_qty")
-			case "RSRCRATE":
-				zeroCostCol("cost_per_qty")
-			case "PROJCOST":
-				redactCol("cost_name", "COST")
-				redactCol("cost_descr", "COSTD")
-				redactCol("po_number", "PO")
-				redactCol("vendor_name", "VEND")
-				zeroCostCol("target_cost")
-				zeroCostCol("act_cost")
-				zeroCostCol("remain_cost")
-			}
-
-			out.WriteString("%R\t")
-			out.WriteString(strings.Join(vals, "\t"))
-			out.WriteByte('\n')
+			flushPendingRow()
+			pendingVals = strings.Split(line[3:], "\t")
+			pendingActive = true
 			continue
 		}
 
+		if pendingActive && len(pendingVals) > 0 && !isUnknownDirective(line) {
+			if line == "" {
+				if len(pendingVals) <= len(fields) {
+					pendingVals[len(pendingVals)-1] += "\n"
+					continue
+				}
+			} else if len(pendingVals) < len(fields) {
+				if tabIdx := strings.IndexByte(line, '\t'); tabIdx >= 0 {
+					pendingVals[len(pendingVals)-1] += "\n" + line[:tabIdx]
+					pendingVals = append(pendingVals, strings.Split(line[tabIdx+1:], "\t")...)
+				} else {
+					pendingVals[len(pendingVals)-1] += "\n" + line
+				}
+				continue
+			} else if strings.IndexByte(line, '\t') < 0 {
+				pendingVals[len(pendingVals)-1] += "\n" + line
+				continue
+			}
+		}
+
+		flushPendingRow()
 		out.WriteString(line)
 		out.WriteByte('\n')
 	}
+	flushPendingRow()
 
 	res := []byte(out.String())
 	sum.OutputBytes = len(res)

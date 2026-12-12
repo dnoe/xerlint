@@ -584,11 +584,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 	}
 
 	// 12. Critical Path Test (CPM integer forward pass + 600-day slip test)
-	minPerDayDefault := int64(480)
-	if defaultCal != nil && defaultCal.MinutesPerDay > 0 {
-		minPerDayDefault = defaultCal.MinutesPerDay
-	}
-	cptPass, cptMakespanMin, cptSlipMin, cptCritCode, cptReason := runCriticalPathTest(doc, defaultCal, primaryProjs)
+	cptPass, cptMakespanMin, cptSlipMin, cptDelayMin, cptCritCode, cptReason := runCriticalPathTest(doc, defaultCal, calMap, primaryProjs)
 	rep.CriticalPathMinutes = cptMakespanMin
 	if hasCritFloat {
 		rep.ProjectFloatMinutes = minCritFloat
@@ -600,7 +596,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 		Applicable:  incompleteLogicEligible > 0,
 		Pass:        incompleteLogicEligible == 0 || cptPass,
 		Numerator:   cptSlipMin,
-		Denominator: 600 * minPerDayDefault,
+		Denominator: cptDelayMin,
 		Target:      "600-day critical activity delay slips finish by 600 days",
 		Actual:      cptReason,
 		Summary:     fmt.Sprintf("CPT on %s: %s", cptCritCode, cptReason),
@@ -609,7 +605,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 	// 13. CPLI = (CPL + TotalFloat) / CPL
 	cplMin := cptMakespanMin
 	if dataDate != nil && maxEarlyEnd != nil && maxEarlyEnd.After(*dataDate) {
-		calCPL := defaultCal.WorkingDaysBetween(*dataDate, *maxEarlyEnd) * minPerDayDefault
+		calCPL := defaultCal.WorkingMinutesBetween(*dataDate, *maxEarlyEnd)
 		if calCPL > cplMin {
 			cplMin = calCPL
 		}
@@ -690,7 +686,11 @@ func Assess(doc *xer.Document, opts Options) Report {
 	return rep
 }
 
-func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, primaryProjs map[string]bool) (pass bool, baseMakespanMin int64, slipMin int64, critCode string, reason string) {
+func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map[string]*xer.Calendar, primaryProjs map[string]bool) (pass bool, baseMakespanMin int64, slipMin int64, delayMin int64, critCode string, reason string) {
+	defaultMinPerDay := int64(480)
+	if defaultCal != nil && defaultCal.MinutesPerDay > 0 {
+		defaultMinPerDay = defaultCal.MinutesPerDay
+	}
 	inScope := func(projID string) bool {
 		return len(primaryProjs) == 0 || projID == "" || primaryProjs[projID]
 	}
@@ -703,7 +703,7 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, primaryPro
 		active[t.TaskID] = t
 	}
 	if len(active) == 0 {
-		return true, 0, 0, "none", "no incomplete activities"
+		return true, 0, 0, 600 * defaultMinPerDay, "none", "no incomplete activities"
 	}
 
 	type edge struct {
@@ -750,26 +750,26 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, primaryPro
 		}
 	}
 	if len(order) < len(active) {
-		return false, 0, 0, "CYCLE", "circular logic dependency prevents CPM topological pass"
+		return false, 0, 0, 600 * defaultMinPerDay, "CYCLE", "circular logic dependency prevents CPM topological pass"
 	}
 
-	minPerDay := int64(480)
-	if defaultCal != nil && defaultCal.MinutesPerDay > 0 {
-		minPerDay = defaultCal.MinutesPerDay
+	taskDur := func(id string) int64 {
+		t := active[id]
+		dur := t.RemainDrtnMin
+		if dur <= 0 && t.StatusCode == "TK_NotStart" {
+			dur = t.TargetDrtnMin
+		}
+		if dur < 0 {
+			dur = 0
+		}
+		return dur
 	}
 
-	forwardPass := func(boostID string, boostMin int64) (makespan int64, ef map[string]int64) {
-		es := make(map[string]int64, len(order))
+	forwardPass := func(boostID string, boostMin int64) (makespan int64, es map[string]int64, ef map[string]int64) {
+		es = make(map[string]int64, len(order))
 		ef = make(map[string]int64, len(order))
 		for _, id := range order {
-			t := active[id]
-			dur := t.RemainDrtnMin
-			if dur <= 0 && t.StatusCode == "TK_NotStart" {
-				dur = t.TargetDrtnMin
-			}
-			if dur < 0 {
-				dur = 0
-			}
+			dur := taskDur(id)
 			if id == boostID {
 				dur += boostMin
 			}
@@ -799,18 +799,14 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, primaryPro
 				makespan = ef[id]
 			}
 		}
-		return makespan, ef
+		return makespan, es, ef
 	}
 
-	baseMakespan, baseEF := forwardPass("", 0)
+	baseMakespan, baseES, baseEF := forwardPass("", 0)
 	if baseMakespan == 0 {
-		return true, 0, 0, "milestone-only", "zero remaining CPM duration"
+		return true, 0, 0, 600 * defaultMinPerDay, "milestone-only", "zero remaining CPM duration"
 	}
 
-	// Pick the driving critical activity: honor explicit DrivingPathFlag candidates first,
-	// falling back to longest-path early-finish chain when none are flagged.
-	var bestID string
-	var bestScore int64 = -1
 	hasDrivingFlag := false
 	for _, id := range order {
 		if active[id].DrivingPathFlag {
@@ -818,43 +814,138 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, primaryPro
 			break
 		}
 	}
-	for _, id := range order {
-		t := active[id]
-		if hasDrivingFlag && !t.DrivingPathFlag {
-			continue
+
+	startPinned := func(v string) bool {
+		if baseES[v] == 0 {
+			return true
 		}
-		score := baseEF[id]
-		if bestID == "" || score > bestScore {
-			bestID = id
-			bestScore = score
+		for _, pe := range preds[v] {
+			u := pe.succID
+			switch pe.predType {
+			case "PR_SS":
+				if baseES[u]+pe.lagMin == baseES[v] {
+					return true
+				}
+			case "PR_FS", "":
+				if baseEF[u]+pe.lagMin == baseES[v] {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	var terminalAtMakespan []string
+	var drivingTerminalAtMakespan []string
+	for _, id := range order {
+		if baseEF[id] == baseMakespan {
+			terminalAtMakespan = append(terminalAtMakespan, id)
+			if active[id].DrivingPathFlag {
+				drivingTerminalAtMakespan = append(drivingTerminalAtMakespan, id)
+			}
 		}
 	}
-	if !hasDrivingFlag && len(order) > 0 {
+	seeds := terminalAtMakespan
+	if hasDrivingFlag && len(drivingTerminalAtMakespan) > 0 {
+		seeds = drivingTerminalAtMakespan
+	}
+
+	// Relation-aware, milestone-traversing, start-slack-safe event-graph backward walk.
+	type eventNode struct {
+		id       string
+		atFinish bool
+	}
+	visited := make(map[eventNode]bool, len(order)*2)
+	eventQueue := make([]eventNode, 0, len(seeds)*2)
+	enqueueEvent := func(id string, atFinish bool) {
+		n := eventNode{id: id, atFinish: atFinish}
+		if !visited[n] {
+			visited[n] = true
+			eventQueue = append(eventQueue, n)
+		}
+	}
+	for _, seed := range seeds {
+		enqueueEvent(seed, true)
+	}
+
+	critDurCandidates := make(map[string]bool)
+	visitedStartPinned := make(map[string]bool)
+	for len(eventQueue) > 0 {
+		cur := eventQueue[0]
+		eventQueue = eventQueue[1:]
+		v := cur.id
+		if cur.atFinish {
+			for _, pe := range preds[v] {
+				u := pe.succID
+				switch pe.predType {
+				case "PR_FF":
+					if baseEF[u]+pe.lagMin == baseEF[v] {
+						enqueueEvent(u, true)
+					}
+				case "PR_SF":
+					if baseES[u]+pe.lagMin == baseEF[v] {
+						enqueueEvent(u, false)
+					}
+				}
+			}
+			if startPinned(v) {
+				visitedStartPinned[v] = true
+				if taskDur(v) > 0 {
+					critDurCandidates[v] = true
+				}
+				enqueueEvent(v, false)
+			}
+		} else {
+			for _, pe := range preds[v] {
+				u := pe.succID
+				switch pe.predType {
+				case "PR_FS", "":
+					if baseEF[u]+pe.lagMin == baseES[v] {
+						enqueueEvent(u, true)
+					}
+				case "PR_SS":
+					if baseES[u]+pe.lagMin == baseES[v] {
+						enqueueEvent(u, false)
+					}
+				}
+			}
+		}
+	}
+
+	var bestID string
+	if len(critDurCandidates) > 0 {
 		for _, id := range order {
-			if baseEF[id] == baseMakespan {
+			if critDurCandidates[id] && active[id].DrivingPathFlag {
 				bestID = id
 				break
 			}
 		}
-		// Walk backward along tight predecessors to pick a real critical activity (not just the final milestone)
-		cur := bestID
-		for steps := 0; steps < len(order); steps++ {
-			moved := false
-			for _, pe := range preds[cur] {
-				if baseEF[pe.succID]+pe.lagMin >= baseEF[cur]-active[cur].RemainDrtnMin && active[pe.succID].RemainDrtnMin > 0 {
-					cur = pe.succID
-					moved = true
+		if bestID == "" {
+			for _, id := range order {
+				if critDurCandidates[id] {
+					bestID = id
 					break
 				}
 			}
-			if !moved {
+		}
+	}
+	if bestID == "" && len(visitedStartPinned) > 0 {
+		for _, id := range order {
+			if visitedStartPinned[id] {
+				bestID = id
 				break
 			}
 		}
-		if cur != "" {
-			bestID = cur
-		}
 	}
+	if bestID == "" && len(seeds) > 0 {
+		bestID = seeds[0]
+	}
+
+	minPerDay := defaultMinPerDay
+	if c := calMap[active[bestID].ClndrID]; c != nil && c.MinutesPerDay > 0 {
+		minPerDay = c.MinutesPerDay
+	}
+	delayMin = 600 * minPerDay
 
 	critCode = active[bestID].TaskCode
 	if critCode == "" {
@@ -872,7 +963,7 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, primaryPro
 		return "", false
 	}
 	if cType, ok := firstHardConstraint(active[bestID]); ok {
-		return false, baseMakespan, 0, critCode, fmt.Sprintf("critical activity %s has hard constraint %s blocking CPM slip", critCode, cType)
+		return false, baseMakespan, 0, delayMin, critCode, fmt.Sprintf("critical activity %s has hard constraint %s blocking CPM slip", critCode, cType)
 	}
 	reachQueue := []string{bestID}
 	reachSeen := map[string]bool{bestID: true}
@@ -887,19 +978,18 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, primaryPro
 					if sCode == "" {
 						sCode = e.succID
 					}
-					return false, baseMakespan, 0, critCode, fmt.Sprintf("downstream critical activity %s has hard constraint %s blocking CPM slip", sCode, cType)
+					return false, baseMakespan, 0, delayMin, critCode, fmt.Sprintf("downstream critical activity %s has hard constraint %s blocking CPM slip", sCode, cType)
 				}
 				reachQueue = append(reachQueue, e.succID)
 			}
 		}
 	}
 
-	delayMin := 600 * minPerDay
-	newMakespan, _ := forwardPass(bestID, delayMin)
+	newMakespan, _, _ := forwardPass(bestID, delayMin)
 	slipMin = newMakespan - baseMakespan
 
 	if slipMin < delayMin {
-		return false, baseMakespan, slipMin, critCode, fmt.Sprintf("slipped %d min vs expected %d min (+600d)", slipMin, delayMin)
+		return false, baseMakespan, slipMin, delayMin, critCode, fmt.Sprintf("slipped %d min vs expected %d min (+600d)", slipMin, delayMin)
 	}
-	return true, baseMakespan, slipMin, critCode, fmt.Sprintf("+%d min (+600d) project finish slip verified", slipMin)
+	return true, baseMakespan, slipMin, delayMin, critCode, fmt.Sprintf("+%d min (+600d) project finish slip verified", slipMin)
 }

@@ -1,8 +1,10 @@
 package xer
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -209,7 +211,7 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 		}
 
 		if len(rawLine) == 0 {
-			if pendingActive && curTableName != "" && pendingColCount < len(curFields) && pendingColCount > 0 {
+			if pendingActive && curTableName != "" && pendingColCount > 0 && pendingColCount <= len(curFields) {
 				if curIngest && len(pendingRow) > 0 {
 					last := pendingRow[len(pendingRow)-1]
 					joined := make([]byte, len(last)+1)
@@ -348,39 +350,56 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 
 		default:
 			// Support multiline P6 %R rows containing unescaped newlines inside note/text fields
-			// before reaching all declared columns (or multiline continuations inside TASKMEMO).
-			if pendingActive && curTableName != "" && pendingColCount > 0 &&
-				(pendingColCount < len(curFields) || (curTableName == "TASKMEMO" && bytes.IndexByte(rawLine, '\t') < 0)) {
-				if curIngest {
-					var first, rest []byte
-					hasTab := false
-					if tabIdx := bytes.IndexByte(rawLine, '\t'); tabIdx >= 0 {
-						first = rawLine[:tabIdx]
-						rest = rawLine[tabIdx+1:]
-						hasTab = true
+			// across all tables (mid-row columns and last-column continuations without tabs).
+			if pendingActive && curTableName != "" && pendingColCount > 0 && !isUnknownXERDirective(rawLine) {
+				if pendingColCount < len(curFields) {
+					if curIngest {
+						var first, rest []byte
+						hasTab := false
+						if tabIdx := bytes.IndexByte(rawLine, '\t'); tabIdx >= 0 {
+							first = rawLine[:tabIdx]
+							rest = rawLine[tabIdx+1:]
+							hasTab = true
+						} else {
+							first = rawLine
+						}
+						last := pendingRow[len(pendingRow)-1]
+						joined := make([]byte, len(last)+1+len(first))
+						copy(joined, last)
+						joined[len(last)] = '\n'
+						copy(joined[len(last)+1:], first)
+						pendingRow[len(pendingRow)-1] = joined
+						if hasTab {
+							pendingRow = appendTabSplit(pendingRow, rest)
+						}
+						pendingColCount = len(pendingRow)
 					} else {
-						first = rawLine
+						pendingColCount += bytes.Count(rawLine, []byte{'\t'})
 					}
-					last := pendingRow[len(pendingRow)-1]
-					joined := make([]byte, len(last)+1+len(first))
-					copy(joined, last)
-					joined[len(last)] = '\n'
-					copy(joined[len(last)+1:], first)
-					pendingRow[len(pendingRow)-1] = joined
-					if hasTab {
-						pendingRow = appendTabSplit(pendingRow, rest)
+					if curTableName == "POBS" {
+						doc.POBS.ByteSize += len(rawLine) + 1
 					}
-					pendingColCount = len(pendingRow)
-				} else {
-					pendingColCount += bytes.Count(rawLine, []byte{'\t'})
+					if !more {
+						goto doneLoop
+					}
+					continue
+				} else if bytes.IndexByte(rawLine, '\t') < 0 {
+					if curIngest && len(pendingRow) > 0 {
+						last := pendingRow[len(pendingRow)-1]
+						joined := make([]byte, len(last)+1+len(rawLine))
+						copy(joined, last)
+						joined[len(last)] = '\n'
+						copy(joined[len(last)+1:], rawLine)
+						pendingRow[len(pendingRow)-1] = joined
+					}
+					if curTableName == "POBS" {
+						doc.POBS.ByteSize += len(rawLine) + 1
+					}
+					if !more {
+						goto doneLoop
+					}
+					continue
 				}
-				if curTableName == "POBS" {
-					doc.POBS.ByteSize += len(rawLine) + 1
-				}
-				if !more {
-					goto doneLoop
-				}
-				continue
 			}
 			flushPendingRow()
 			doc.appendDiagnostic(Diagnostic{
@@ -425,7 +444,7 @@ doneLoop:
 	// Parse calendar clndr_data after all rows loaded.
 	for i := range doc.Calendars {
 		c := &doc.Calendars[i]
-		c.WeekMinutes, c.Workdays, c.ExceptionHolidays, c.ExceptionWorkdays = ParseCalendarData(c.RawData, c.DayHoursE4)
+		c.WeekMinutes, c.Workdays, c.WeekShifts, c.ExceptionHolidays, c.ExceptionWorkdays, c.ExceptionWorkShifts = parseCalendarDataFull(c.RawData, c.DayHoursE4)
 		c.Holidays = SortedHolidays(c.ExceptionHolidays)
 		c.MinutesPerDay = HoursE4ToMinutes(c.DayHoursE4)
 		if c.MinutesPerDay <= 0 {
@@ -434,6 +453,13 @@ doneLoop:
 	}
 
 	return doc, nil
+}
+
+func isUnknownXERDirective(line []byte) bool {
+	if len(line) < 2 || line[0] != '%' || line[1] < 'A' || line[1] > 'Z' {
+		return false
+	}
+	return len(line) == 2 || line[2] == '\t'
 }
 
 func inferMinutesPerDay(weekMin [7]int64) int64 {
@@ -782,43 +808,121 @@ func (d *Document) ingestRow(table string, line int, colIdx map[string]int, row 
 	}
 }
 
-// CleanXER strips POBS (and optionally RISKTYPE) bloat tables and repairs CP1252 encoding
-// while keeping all remaining tables and columns intact.
-func CleanXER(raw []byte, opts CleanOptions) ([]byte, CleanReport, error) {
-	if len(raw) > MaxScheduleBytes {
-		return nil, CleanReport{}, fmt.Errorf("%w: %d bytes", ErrTooLarge, len(raw))
-	}
-	if HasUTF16BOM(raw) || bytes.IndexByte(raw, 0) >= 0 {
-		return nil, CleanReport{}, ErrUnknownDialect
-	}
-	trimmed, _ := StripBOM(raw)
-	wsTrimmed := bytes.TrimLeft(trimmed, " \t\r\n")
-	if !bytes.HasPrefix(wsTrimmed, []byte("ERMHDR")) {
-		return nil, CleanReport{}, ErrUnknownDialect
-	}
+const (
+	maxCleanLineBytes         = 16 << 20
+	maxCleanLeadingBlankBytes = 64 << 10
+)
 
-	rep := CleanReport{InputBytes: len(raw)}
-	data := trimmed
-	if opts.RepairMojibake && !utf8.Valid(trimmed) {
-		data = decodeCP1252(trimmed)
-		rep.MojibakeRepaired = true
-	}
-
-	lines := strings.Split(string(data), "\n")
-	var out strings.Builder
-	out.Grow(len(data))
-
-	curTable := ""
-	skipTable := false
-	for idx, rawLine := range lines {
-		line := strings.TrimSuffix(rawLine, "\r")
-		if idx == len(lines)-1 && line == "" {
-			continue
+func readStreamLine(br *bufio.Reader, maxLen int) ([]byte, bool, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(buf)+len(frag) > maxLen {
+			return nil, false, fmt.Errorf("%w: XER line exceeds %d byte limit", ErrTooLarge, maxLen)
 		}
-		if strings.HasPrefix(line, "%T\t") {
-			curTable = strings.TrimSpace(strings.TrimPrefix(line, "%T\t"))
+		if len(buf) == 0 && (err == nil || err == io.EOF) {
+			return frag, err == io.EOF, nil
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return buf, false, nil
+		}
+		if err == io.EOF {
+			return buf, true, nil
+		}
+		if err != bufio.ErrBufferFull {
+			return buf, false, err
+		}
+	}
+}
+
+// CleanXERStream streams a Primavera P6 .xer input from r to w in O(1) memory,
+// stripping POBS (and optionally RISKTYPE) bloat tables and repairing CP1252 encoding
+// on kept lines while keeping all remaining tables and columns intact.
+func CleanXERStream(r io.Reader, w io.Writer, opts CleanOptions) (CleanReport, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	bw := bufio.NewWriterSize(w, 64*1024)
+
+	var (
+		rep          CleanReport
+		sawHeader    bool
+		leadingLines [][]byte
+		leadingBytes int
+		curTable     string
+		skipTable    bool
+		lineNum      int
+	)
+
+	writeKeptLine := func(line []byte) error {
+		if opts.RepairMojibake && !utf8.Valid(line) {
+			line = decodeCP1252(line)
+			rep.MojibakeRepaired = true
+		}
+		if _, err := bw.Write(line); err != nil {
+			return err
+		}
+		if err := bw.WriteByte('\n'); err != nil {
+			return err
+		}
+		rep.OutputBytes += len(line) + 1
+		return nil
+	}
+
+	for {
+		rawLine, eof, err := readStreamLine(br, maxCleanLineBytes)
+		if err != nil {
+			return CleanReport{}, err
+		}
+		if len(rawLine) == 0 && eof {
+			break
+		}
+		lineNum++
+		rep.InputBytes += len(rawLine)
+
+		line := bytes.TrimSuffix(rawLine, []byte{'\n'})
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+
+		if bytes.IndexByte(line, 0) >= 0 {
+			return CleanReport{}, ErrUnknownDialect
+		}
+		if lineNum == 1 {
+			if HasUTF16BOM(line) {
+				return CleanReport{}, ErrUnknownDialect
+			}
+			line, _ = StripBOM(line)
+		}
+
+		if !sawHeader {
+			if len(bytes.TrimSpace(line)) == 0 {
+				if eof {
+					return CleanReport{}, ErrUnknownDialect
+				}
+				leadingBytes += len(line) + 1
+				if leadingBytes > maxCleanLeadingBlankBytes {
+					return CleanReport{}, ErrUnknownDialect
+				}
+				cp := make([]byte, len(line))
+				copy(cp, line)
+				leadingLines = append(leadingLines, cp)
+				continue
+			}
+			ws := bytes.TrimLeft(line, " \t")
+			if !bytes.HasPrefix(ws, []byte("ERMHDR")) {
+				return CleanReport{}, ErrUnknownDialect
+			}
+			sawHeader = true
+			for _, ll := range leadingLines {
+				if wErr := writeKeptLine(ll); wErr != nil {
+					return CleanReport{}, wErr
+				}
+			}
+			leadingLines = nil
+		}
+
+		if bytes.HasPrefix(line, []byte("%T\t")) {
+			curTable = strings.TrimSpace(string(line[3:]))
 			skipTable = (opts.StripPOBS && curTable == "POBS") || (opts.StripRiskType && curTable == "RISKTYPE")
-		} else if line == "%E" || strings.HasPrefix(line, "%E\t") {
+		} else if bytes.Equal(line, []byte("%E")) || bytes.HasPrefix(line, []byte("%E\t")) {
 			curTable = ""
 			skipTable = false
 		}
@@ -826,23 +930,47 @@ func CleanXER(raw []byte, opts CleanOptions) ([]byte, CleanReport, error) {
 		if skipTable {
 			switch curTable {
 			case "POBS":
-				if strings.HasPrefix(line, "%R\t") {
+				if bytes.HasPrefix(line, []byte("%R\t")) {
 					rep.POBSRowsRemoved++
 				}
 				rep.POBSBytesRemoved += len(line) + 1
 			case "RISKTYPE":
-				if strings.HasPrefix(line, "%R\t") {
+				if bytes.HasPrefix(line, []byte("%R\t")) {
 					rep.RiskTypeRowsRemoved++
 				}
 				rep.RiskTypeBytesRemoved += len(line) + 1
 			}
-			continue
+		} else {
+			if wErr := writeKeptLine(line); wErr != nil {
+				return CleanReport{}, wErr
+			}
 		}
-		out.WriteString(line)
-		out.WriteByte('\n')
+
+		if eof {
+			break
+		}
 	}
 
-	res := []byte(out.String())
-	rep.OutputBytes = len(res)
-	return res, rep, nil
+	if !sawHeader {
+		return CleanReport{}, ErrUnknownDialect
+	}
+	if err := bw.Flush(); err != nil {
+		return CleanReport{}, err
+	}
+	return rep, nil
+}
+
+// CleanXER strips POBS (and optionally RISKTYPE) bloat tables and repairs CP1252 encoding
+// while keeping all remaining tables and columns intact.
+func CleanXER(raw []byte, opts CleanOptions) ([]byte, CleanReport, error) {
+	if len(raw) > MaxScheduleBytes {
+		return nil, CleanReport{}, fmt.Errorf("%w: %d bytes", ErrTooLarge, len(raw))
+	}
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	rep, err := CleanXERStream(bytes.NewReader(raw), &out, opts)
+	if err != nil {
+		return nil, CleanReport{}, err
+	}
+	return out.Bytes(), rep, nil
 }

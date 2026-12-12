@@ -201,3 +201,81 @@ func TestTKActiveDCMA09CSMEOBMultiProjectLOEAndDesktopMSPDI(t *testing.T) {
 		}
 	}
 }
+
+func TestDCMA12RelationAwareBackwardWalkAndTaskCalendarDenominator(t *testing.T) {
+	// NIT-663: PR_SS, PR_FF, PR_SF, 0-dur milestones, start-slack-safe selection, and task calendar denominator.
+	sched := "ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\tlast_recalc_date\n%R\t1\tCPT\t2026-11-01 08:00\n" +
+		"%T\tCALENDAR\n%F\tclndr_id\tdefault_flag\tclndr_name\tday_hr_cnt\tclndr_data\n" +
+		"%R\t1\tY\t8h\t8.0\t\n" +
+		"%R\t2\tN\t10h\t10.0\t\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\twbs_id\tclndr_id\ttask_code\ttask_name\ttask_type\tstatus_code\ttarget_drtn_hr_cnt\tremain_drtn_hr_cnt\ttotal_float_hr_cnt\tdriving_path_flag\n" +
+		// T1 (cal=2, 10h/d) ->SS(0)-> T2(10h) ->FS(0)-> M1(0h) ->FS(0)-> T3(10h) ->FF(5h lag on 10h)-> T4(2h, start not pinned) ->SF(10h)-> M2(0h)
+		"%R\t1\t1\t1\t2\tT1\tDriver Start\tTT_Task\tTK_NotStart\t20\t20\t0\tY\n" +
+		"%R\t2\t1\t1\t1\tT2\tSS Follow\tTT_Task\tTK_NotStart\t10\t10\t0\tY\n" +
+		"%R\t3\t1\t1\t1\tM1\tMid Mile\tTT_Mile\tTK_NotStart\t0\t0\t0\tY\n" +
+		"%R\t4\t1\t1\t2\tT3\tCore Work\tTT_Task\tTK_NotStart\t10\t10\t0\tY\n" +
+		"%R\t5\t1\t1\t1\tT4\tFF Finish\tTT_Task\tTK_NotStart\t2\t2\t0\tY\n" +
+		"%R\t6\t1\t1\t1\tM2\tEnd Mile\tTT_FinMile\tTK_NotStart\t0\t0\t0\tY\n" +
+		"%T\tTASKPRED\n%F\ttask_pred_id\ttask_id\tpred_task_id\tproj_id\tpred_type\tlag_hr_cnt\n" +
+		"%R\t1\t2\t1\t1\tPR_SS\t0\n" +
+		"%R\t2\t3\t2\t1\tPR_FS\t0\n" +
+		"%R\t3\t4\t3\t1\tPR_FS\t0\n" +
+		"%R\t4\t5\t4\t1\tPR_FF\t5\n" +
+		"%R\t5\t6\t5\t1\tPR_FS\t0\n" +
+		"%E\n"
+
+	doc, err := xer.Parse([]byte(sched), xer.ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	rep := Assess(doc, DefaultOptions())
+	var m12 Metric
+	for _, m := range rep.Metrics {
+		if m.ID == "DCMA-12" {
+			m12 = m
+			break
+		}
+	}
+	// T4 is FF-driven (start slack > 0), M1/M2 are 0-dur milestones, T1 has SS pred only to T2 (T1's finish doesn't drive T2),
+	// so T2 (or T3 via M1) is selected! Wait: in T1 ->SS-> T2 ->FS-> M1 ->FS-> T3 ->FF(5h)-> T4 ->FS-> M2:
+	// T2 (clndr_id=1, 480m) is earliest positive-duration candidate on the driving chain.
+	if !m12.Pass || m12.Numerator != m12.Denominator {
+		t.Fatalf("expected DCMA-12 pass across PR_SS/PR_FF/0-dur milestones, got %+v", m12)
+	}
+
+	// Test PR_SF + task calendar denominator (cal 2 = 600m/day -> denominator 600*600 = 360000) when critical task uses cal 2.
+	sfSched := "ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\tlast_recalc_date\n%R\t1\tSF\t2026-11-01 08:00\n" +
+		"%T\tCALENDAR\n%F\tclndr_id\tdefault_flag\tclndr_name\tday_hr_cnt\tclndr_data\n" +
+		"%R\t1\tY\t8h\t8.0\t\n" +
+		"%R\t2\tN\t10h\t10.0\t\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\twbs_id\tclndr_id\ttask_code\ttask_name\ttask_type\tstatus_code\ttarget_drtn_hr_cnt\tremain_drtn_hr_cnt\ttotal_float_hr_cnt\tdriving_path_flag\n" +
+		"%R\t1\t1\t1\t2\tP1\tPhase 1\tTT_Task\tTK_NotStart\t10\t10\t0\tY\n" +
+		"%R\t2\t1\t1\t1\tM1\tGate Mile\tTT_Mile\tTK_NotStart\t0\t0\t0\tY\n" +
+		"%R\t3\t1\t1\t1\tA2\tSF Target\tTT_Task\tTK_NotStart\t10\t10\t0\tY\n" +
+		"%R\t4\t1\t1\t1\tA3\tEnd Cap\tTT_Task\tTK_NotStart\t2\t2\t0\tY\n" +
+		"%T\tTASKPRED\n%F\ttask_pred_id\ttask_id\tpred_task_id\tproj_id\tpred_type\tlag_hr_cnt\n" +
+		"%R\t1\t2\t1\t1\tPR_FS\t0\n" +
+		"%R\t2\t3\t2\t1\tPR_FS\t0\n" +
+		"%R\t3\t4\t3\t1\tPR_SF\t20\n" + // A3 finish = A2.ES + 20h = 30h; A3.ES = 28h (start not pinned!)
+		"%E\n"
+
+	dSF, err := xer.Parse([]byte(sfSched), xer.ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse SF error: %v", err)
+	}
+	rSF := Assess(dSF, DefaultOptions())
+	var m12SF Metric
+	for _, m := range rSF.Metrics {
+		if m.ID == "DCMA-12" {
+			m12SF = m
+			break
+		}
+	}
+	// Walk from (A3, true) -PR_SF-> (A2, false) -PR_FS-> (M1, true) -> (M1, false) -PR_FS-> (P1, true)
+	// P1 uses calendar 2 (10h/day = 600 min/day), so Denominator must be 600*600 = 360000!
+	if !m12SF.Pass || m12SF.Denominator != 600*600 || m12SF.Numerator != 600*600 {
+		t.Fatalf("expected PR_SF + 0-dur milestone walk to pick P1 (cal=2, 600m/d => 360000), got %+v", m12SF)
+	}
+}

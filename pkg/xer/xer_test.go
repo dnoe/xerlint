@@ -252,23 +252,40 @@ func TestMSPDIFidelityAndXMLBounds(t *testing.T) {
 
 func TestWorkingDaysBetweenO1AccuracyAndPerf(t *testing.T) {
 	oracle := func(c *Calendar, start, end time.Time) int64 {
-		s := time.Date(start.UTC().Year(), start.UTC().Month(), start.UTC().Day(), 0, 0, 0, 0, time.UTC)
-		e := time.Date(end.UTC().Year(), end.UTC().Month(), end.UTC().Day(), 0, 0, 0, 0, time.UTC)
-		if s.Equal(e) {
+		sU := start.UTC()
+		eU := end.UTC()
+		sAbsMin := utcEpochDay(sU)*1440 + int64(sU.Hour()*60+sU.Minute())
+		eAbsMin := utcEpochDay(eU)*1440 + int64(eU.Hour()*60+eU.Minute())
+		if sAbsMin == eAbsMin {
 			return 0
 		}
 		sign := int64(1)
-		if e.Before(s) {
-			s, e = e, s
+		if eAbsMin < sAbsMin {
+			sAbsMin, eAbsMin = eAbsMin, sAbsMin
 			sign = -1
 		}
-		var count int64
-		for cur := s; cur.Before(e); cur = cur.AddDate(0, 0, 1) {
-			if c.IsWorkingDay(cur) {
-				count++
+		sDay := floorDiv(sAbsMin, 1440)
+		lastDay := floorDiv(eAbsMin-1, 1440)
+		var totalMin int64
+		for d := sDay - 1; d <= lastDay; d++ {
+			tDay := time.Unix(d*86400, 0).UTC()
+			if !c.IsWorkingDay(tDay) {
+				continue
 			}
+			key := tDay.Format("2006-01-02")
+			var shifts []ShiftInterval
+			if c != nil && c.ExceptionWorkdays[key] {
+				shifts = c.exceptionDayShifts(key)
+			} else {
+				shifts = c.weekdayShifts(int(tDay.Weekday()))
+			}
+			totalMin += intersectShifts(d, shifts, sAbsMin, eAbsMin)
 		}
-		return sign * count
+		if totalMin == 0 {
+			return 0
+		}
+		dayMin := c.nominalMinutesPerDay()
+		return sign * ((totalMin + dayMin/2) / dayMin)
 	}
 
 	monFri := [7]bool{false, true, true, true, true, true, false}
@@ -488,5 +505,145 @@ func Test9ColERMHDRDesktopMSXMLAndTKActiveValidate(t *testing.T) {
 	}
 	if len(dx.Resources) != 1 || len(dx.TaskResources) != 0 {
 		t.Fatalf("expected -65535 unassigned & inactive assignments excluded, got rsrc=%d asgn=%d", len(dx.Resources), len(dx.TaskResources))
+	}
+}
+
+func TestCalendarShiftsOvernight24hExceptionsAndIntersection(t *testing.T) {
+	// Standard Mon-Fri 08:00-12:00 / 13:00-17:00
+	doc, err := Parse([]byte(sampleValidXER), ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	stdCal := &doc.Calendars[0]
+	mon08 := time.Date(2026, 11, 2, 8, 0, 0, 0, time.UTC)
+	mon17 := time.Date(2026, 11, 2, 17, 0, 0, 0, time.UTC)
+	fri17 := time.Date(2026, 11, 6, 17, 0, 0, 0, time.UTC)
+	if got := stdCal.WorkingDaysBetween(mon08, mon17); got != 1 {
+		t.Fatalf("Mon 08:00..17:00 = %d, want 1", got)
+	}
+	if got := stdCal.WorkingDaysBetween(mon08, fri17); got != 5 {
+		t.Fatalf("Mon 08:00..Fri 17:00 = %d, want 5", got)
+	}
+	if got := stdCal.WorkingMinutesBetween(mon08, fri17); got != 2400 {
+		t.Fatalf("Mon 08:00..Fri 17:00 minutes = %d, want 2400", got)
+	}
+
+	// 24h calendar (00:00..00:00) and overnight shift (22:00..06:00) + (0|2|Exceptions(...) / (0|10|Exceptions(...)
+	cal24Raw := "(0||CalendarData()(0||DaysOfWeek()" +
+		"(0||1()(0||0(s|00:00|f|00:00)()))(0||2()(0||0(s|00:00|f|00:00)()))(0||3()(0||0(s|00:00|f|00:00)()))" +
+		"(0||4()(0||0(s|00:00|f|00:00)()))(0||5()(0||0(s|00:00|f|00:00)()))(0||6()(0||0(s|00:00|f|00:00)()))(0||7()(0||0(s|00:00|f|00:00)()))" +
+		")(0|10|Exceptions()(0||0(d|46350)())))"
+	wm24, wd24, ws24, hol24, _, _ := parseCalendarDataFull(cal24Raw, 240000)
+	if !wd24[0] || wm24[1] != 1440 || len(ws24[1]) != 1 || ws24[1][0].EndMin != 1440 {
+		t.Fatalf("24h calendar parse mismatch: wm=%+v wd=%+v ws=%+v", wm24, wd24, ws24)
+	}
+	if !hol24["2026-11-24"] {
+		t.Fatalf("expected (0|10|Exceptions(...)) holiday 2026-11-24, got %v", hol24)
+	}
+	c24 := &Calendar{
+		MinutesPerDay:     1440,
+		WeekMinutes:       wm24,
+		Workdays:          wd24,
+		WeekShifts:        ws24,
+		ExceptionHolidays: hol24,
+	}
+	if got := c24.WorkingMinutesBetween(mon08, mon08.Add(24*time.Hour)); got != 1440 {
+		t.Fatalf("24h WorkingMinutesBetween(24h) = %d, want 1440", got)
+	}
+
+	// Overnight shift 22:00..06:00 + (0|2|Exceptions(...) work override with shift
+	nightRaw := "(0||CalendarData()(0||DaysOfWeek()" +
+		"(0||1())(0||2()(0||0(s|22:00)(f|06:00)))(0||3()(0||0(s|22:00)(f|06:00)))(0||4()(0||0(s|22:00)(f|06:00)))" +
+		"(0||5()(0||0(s|22:00)(f|06:00)))(0||6()(0||0(s|22:00)(f|06:00)))(0||7()))" +
+		"(0|2|Exceptions()(0||0(d|46347)(0||0(s|08:00|f|12:00)()))))"
+	wmN, wdN, wsN, _, ovN, excShiftsN := parseCalendarDataFull(nightRaw, 480000)
+	if wmN[1] != 480 || len(wsN[1]) != 1 || wsN[1][0].StartMin != 1320 || wsN[1][0].EndMin != 1800 {
+		t.Fatalf("overnight shift mismatch: wm=%+v ws=%+v", wmN, wsN)
+	}
+	if !ovN["2026-11-21"] || len(excShiftsN["2026-11-21"]) != 1 || excShiftsN["2026-11-21"][0].EndMin != 720 {
+		t.Fatalf("expected (0|2|Exceptions(...)) work override 2026-11-21 08:00..12:00, got ov=%v shifts=%v", ovN, excShiftsN)
+	}
+	cNight := &Calendar{
+		MinutesPerDay:       480,
+		WeekMinutes:         wmN,
+		Workdays:            wdN,
+		WeekShifts:          wsN,
+		ExceptionWorkdays:   ovN,
+		ExceptionWorkShifts: excShiftsN,
+	}
+	tue00 := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
+	tue06 := time.Date(2026, 11, 3, 6, 0, 0, 0, time.UTC)
+	if got := cNight.WorkingMinutesBetween(tue00, tue06); got != 360 {
+		t.Fatalf("overnight spillover Tue 00:00..06:00 = %d, want 360", got)
+	}
+	if _, ok := parseHHMM("24:01"); ok {
+		t.Fatal("expected parseHHMM(24:01) to be rejected")
+	}
+}
+
+func TestMultilinePercentRAllTablesAndCleanStreamLargePOBS(t *testing.T) {
+	multi := "ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\n%R\t1\tML\n" +
+		"%T\tRSRC\n%F\trsrc_id\trsrc_name\trsrc_short_name\temail_addr\n" +
+		"%R\t7\tAlice\nSmith\tAS\talice@example.com\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\ttask_code\ttask_name\n" +
+		"%R\t1\t1\tA1\tPour\nConcrete\nSlab\n" +
+		"%T\tUDFVALUE\n%F\tudf_type_id\tfk_id\tproj_id\tudf_text\n" +
+		"%R\t1\t1\t1\tNote line 1\nNote line 2\n" +
+		"%T\tPROJCOST\n%F\tcost_id\tproj_id\tcost_descr\n" +
+		"%R\t1\t1\tCost line 1\nCost line 2\n" +
+		"%E\n"
+
+	doc, err := Parse([]byte(multi), ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse multiline failed: %v", err)
+	}
+	if doc.HasErrors() {
+		t.Fatalf("unexpected diagnostics on multiline rows across tables: %+v", doc.Diagnostics)
+	}
+	if len(doc.Resources) != 1 || !strings.Contains(doc.Resources[0].Name, "Smith") {
+		t.Fatalf("RSRC multiline failed: %+v", doc.Resources)
+	}
+	if len(doc.Tasks) != 1 || !strings.Contains(doc.Tasks[0].TaskName, "Slab") {
+		t.Fatalf("TASK last-col multiline failed: %+v", doc.Tasks)
+	}
+	if len(doc.UDFValues) != 1 || !strings.Contains(doc.UDFValues[0].Text, "Note line 2") {
+		t.Fatalf("UDFVALUE last-col multiline failed: %+v", doc.UDFValues)
+	}
+
+	// Unknown directive inside multiline still flagged
+	badDir := strings.Replace(multi, "Note line 2\n", "%X\tunknown\n", 1)
+	dBad, _ := Parse([]byte(badDir), ParseOptions{})
+	foundUnexpected := false
+	for _, dg := range dBad.Diagnostics {
+		if dg.Code == "ERR_XER_UNEXPECTED_LINE" {
+			foundUnexpected = true
+		}
+	}
+	if !foundUnexpected {
+		t.Fatalf("expected ERR_XER_UNEXPECTED_LINE for unknown %%X directive, got %+v", dBad.Diagnostics)
+	}
+
+	// CleanXERStream on >25 MiB POBS input
+	var sb strings.Builder
+	sb.WriteString("ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n")
+	sb.WriteString("%T\tPOBS\n%F\tpobs_id\tpobs_name\n")
+	rowPad := strings.Repeat("Z", 1024)
+	const pobsRows = 26000 // >26 MiB
+	for i := 0; i < pobsRows; i++ {
+		fmt.Fprintf(&sb, "%%R\t%d\t%s\n", i+1, rowPad)
+	}
+	sb.WriteString("%T\tPROJECT\n%F\tproj_id\tproj_short_name\n%R\t1\tBIG\n%E\n")
+	bigInput := sb.String()
+	if len(bigInput) <= MaxScheduleBytes {
+		t.Fatalf("expected >25 MiB test input, got %d bytes", len(bigInput))
+	}
+	var out strings.Builder
+	rep, err := CleanXERStream(strings.NewReader(bigInput), &out, CleanOptions{StripPOBS: true, RepairMojibake: true})
+	if err != nil {
+		t.Fatalf("CleanXERStream >25 MiB failed: %v", err)
+	}
+	if rep.POBSRowsRemoved != pobsRows || rep.InputBytes != len(bigInput) || strings.Contains(out.String(), "%T\tPOBS") {
+		t.Fatalf("unexpected CleanXERStream report: %+v", rep)
 	}
 }

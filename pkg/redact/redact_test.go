@@ -101,3 +101,43 @@ func TestRedactExtendedFieldsAndEphemeralSalt(t *testing.T) {
 		t.Fatalf("expected >=12 hex char ROLE tag in %s", red)
 	}
 }
+
+func TestRedactMultilineRowsAcrossTables(t *testing.T) {
+	raw := "ERMHDR\t22.12\t2026-11-01\tProject\tjdoe\tDB\tJane Doe\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\n%R\t1\tPRJ-1\n" +
+		"%T\tRSRC\n%F\trsrc_id\trsrc_name\temail_addr\trsrc_notes\n" +
+		"%R\t1\tAlice\nSecretLast\talice@secret.invalid\tLine 1 PII\nLine 2 PII\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\ttask_code\ttask_name\n" +
+		"%R\t1\t1\tA10\tSecret Task Line 1\nSecret Task Line 2\n" +
+		"%T\tUDFVALUE\n%F\tudf_type_id\tfk_id\tproj_id\tudf_text\n" +
+		"%R\t1\t1\t1\tSecret UDF Line 1\nSecret UDF Line 2\n" +
+		"%T\tPROJCOST\n%F\tcost_id\tproj_id\tcost_name\tcost_descr\n" +
+		"%R\t1\t1\tSecret Cost\tCost Descr 1\nCost Descr 2\n" +
+		"%E\n"
+
+	redBytes, _, err := RedactXER([]byte(raw), Options{Salt: "ml-salt", ScrubCosts: true, StripPOBS: true})
+	if err != nil {
+		t.Fatalf("RedactXER multiline failed: %v", err)
+	}
+	red := string(redBytes)
+	for _, leak := range []string{
+		"SecretLast", "alice@secret.invalid", "Line 1 PII", "Line 2 PII",
+		"Secret Task Line 1", "Secret Task Line 2",
+		"Secret UDF Line 1", "Secret UDF Line 2",
+		"Secret Cost", "Cost Descr 1", "Cost Descr 2",
+	} {
+		if strings.Contains(red, leak) {
+			t.Fatalf("multiline redaction leaked %q in:\n%s", leak, red)
+		}
+	}
+	doc, err := xer.Parse(redBytes, xer.ParseOptions{})
+	if err != nil {
+		t.Fatalf("re-parse redacted multiline XER failed: %v", err)
+	}
+	if doc.HasErrors() {
+		t.Fatalf("re-parsed redacted multiline XER has errors: %+v", doc.Diagnostics)
+	}
+	if len(doc.Resources) != 1 || !strings.HasPrefix(doc.Resources[0].Email, "EMAIL-") {
+		t.Fatalf("column alignment broken after RSRC multiline redaction: %+v", doc.Resources)
+	}
+}
