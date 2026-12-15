@@ -105,6 +105,15 @@ func TestXMLDTDRejectedAtByteZero(t *testing.T) {
 	if !errors.Is(err, ErrXMLDTDProhibited) {
 		t.Fatalf("expected ErrXMLDTDProhibited, got %v", err)
 	}
+	for _, decl := range []string{
+		`<?xml version="1.0"?><!ELEMENT foo ANY><Project/>`,
+		`<?xml version="1.0"?><!ATTLIST foo bar CDATA #IMPLIED><Project/>`,
+		`<?xml version="1.0"?><!NOTATION gif SYSTEM "image/gif"><Project/>`,
+	} {
+		if _, err := Parse([]byte(decl), ParseOptions{}); !errors.Is(err, ErrXMLDTDProhibited) {
+			t.Fatalf("expected ErrXMLDTDProhibited for %q, got %v", decl, err)
+		}
+	}
 }
 
 func TestParseMSPDIXML(t *testing.T) {

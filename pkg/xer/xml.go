@@ -48,7 +48,11 @@ func ScanXMLFirewall(raw []byte) error {
 		pos := i + idx
 		rest := trimmed[pos:]
 		if len(rest) >= 2 && rest[1] == '!' {
-			if hasPrefixFoldASCII(rest, "<!doctype") || hasPrefixFoldASCII(rest, "<!entity") {
+			if hasPrefixFoldASCII(rest, "<!doctype") ||
+				hasPrefixFoldASCII(rest, "<!entity") ||
+				hasPrefixFoldASCII(rest, "<!element") ||
+				hasPrefixFoldASCII(rest, "<!attlist") ||
+				hasPrefixFoldASCII(rest, "<!notation") {
 				return ErrXMLDTDProhibited
 			}
 		}
