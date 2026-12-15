@@ -360,9 +360,9 @@ func daysFromCivil(y, m, d int64) int64 {
 	} else {
 		mp = m + 9
 	}
-	doy := (153*mp+2)/5 + d - 1                                   // [0, 365]
-	doe := yoe*365 + yoe/4 - yoe/100 + doy                         // [0, 146096]
-	return era*146097 + doe - 719468                               // relative to 1970-01-01
+	doy := (153*mp+2)/5 + d - 1            // [0, 365]
+	doe := yoe*365 + yoe/4 - yoe/100 + doy // [0, 146096]
+	return era*146097 + doe - 719468       // relative to 1970-01-01
 }
 
 func utcEpochDay(t time.Time) int64 {

@@ -32,3 +32,10 @@ jobs:
         run: |
           go test -count=1 -race -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out
+
+      - name: Fuzz smoke checks
+        run: |
+          go test -run=^$ -fuzz="^FuzzRedactXER$" -fuzztime=2s ./pkg/redact
+          for target in FuzzParseAndValidateXER FuzzCleanXER FuzzParseMSPDIAndXMLFirewall FuzzParseCalendarData FuzzDecimalAndEncoding; do
+            go test -run=^$ -fuzz="^${target}$" -fuzztime=2s ./pkg/xer
+          done
