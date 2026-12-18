@@ -292,9 +292,11 @@ func Run(ctx context.Context, cfg Config) (*SuiteReport, error) {
 		}
 	}
 
-	if strings.TrimSpace(cfg.APIKey) != "" && has(ProfileParse) {
-		if matchesFilter(cfg.Filter, "api_parse_clean_xer") {
-			st := time.Now()
+	if has(ProfileParse) && matchesFilter(cfg.Filter, "api_parse_clean_xer") {
+		st := time.Now()
+		if strings.TrimSpace(cfg.APIKey) == "" {
+			record("api_parse_clean_xer", ProfileParse, "skip", "XERHOOK_API_KEY not set", time.Since(st), 0)
+		} else {
 			raw, _ := EmbeddedTestdata.ReadFile("testdata/valid_p6_r22_clean.xer")
 			code, body, reqErr := doReq(http.MethodPost, baseURL+"/v1/parse?profile=dcma14", "text/plain", raw, cfg.APIKey)
 			var out struct {
@@ -305,6 +307,94 @@ func Run(ctx context.Context, cfg Config) (*SuiteReport, error) {
 				record("api_parse_clean_xer", ProfileParse, "fail", fmt.Sprintf("status=%d schema=%s err=%v", code, out.Schema, reqErr), time.Since(st), 0)
 			} else {
 				record("api_parse_clean_xer", ProfileParse, "pass", "", time.Since(st), 1)
+			}
+		}
+	}
+
+	if has(ProfileDiff) {
+		raw, _ := EmbeddedTestdata.ReadFile("testdata/valid_p6_r22_clean.xer")
+		upd := bytes.Replace(raw, []byte("\tSpread Footings\tTT_Task\tTK_NotStart\t0\t80\t80\t"), []byte("\tSpread Footings\tTT_Task\tTK_NotStart\t0\t120\t120\t"), 1)
+		if matchesFilter(cfg.Filter, "public_demo_diff") {
+			st := time.Now()
+			reqBody, _ := json.Marshal(map[string]string{"baseline": string(raw), "update": string(upd)})
+			code, body, reqErr := doReq(http.MethodPost, webURL+"/v1/demo/diff", "application/json", reqBody, "")
+			var out struct {
+				Schema string `json:"schema"`
+			}
+			_ = json.Unmarshal(body, &out)
+			if reqErr != nil || code != 200 || out.Schema != "xerhook.diff/v1" {
+				record("public_demo_diff", ProfileDiff, "fail", fmt.Sprintf("status=%d schema=%s err=%v", code, out.Schema, reqErr), time.Since(st), 0)
+			} else {
+				record("public_demo_diff", ProfileDiff, "pass", "", time.Since(st), 0)
+			}
+		}
+		if matchesFilter(cfg.Filter, "api_diff_schedule") {
+			st := time.Now()
+			if strings.TrimSpace(cfg.APIKey) == "" {
+				record("api_diff_schedule", ProfileDiff, "skip", "XERHOOK_API_KEY not set", time.Since(st), 0)
+			} else {
+				reqBody, _ := json.Marshal(map[string]string{"baseline_text": string(raw), "update_text": string(upd)})
+				code, body, reqErr := doReq(http.MethodPost, baseURL+"/v1/diff", "application/json", reqBody, cfg.APIKey)
+				var out struct {
+					Schema string `json:"schema"`
+				}
+				_ = json.Unmarshal(body, &out)
+				if reqErr != nil || code != 200 || out.Schema != "xerhook.diff/v1" {
+					record("api_diff_schedule", ProfileDiff, "fail", fmt.Sprintf("status=%d schema=%s err=%v", code, out.Schema, reqErr), time.Since(st), 0)
+				} else {
+					record("api_diff_schedule", ProfileDiff, "pass", "", time.Since(st), 2)
+				}
+			}
+		}
+	}
+
+	if has(ProfileConvert) {
+		raw, _ := EmbeddedTestdata.ReadFile("testdata/valid_p6_r22_clean.xer")
+		if matchesFilter(cfg.Filter, "api_convert_to_xer") {
+			st := time.Now()
+			if strings.TrimSpace(cfg.APIKey) == "" {
+				record("api_convert_to_xer", ProfileConvert, "skip", "XERHOOK_API_KEY not set", time.Since(st), 0)
+			} else {
+				code, body, reqErr := doReq(http.MethodPost, baseURL+"/v1/convert?to=xer", "text/plain", raw, cfg.APIKey)
+				if reqErr != nil || code != 200 || !bytes.HasPrefix(bytes.TrimSpace(body), []byte("ERMHDR")) {
+					record("api_convert_to_xer", ProfileConvert, "fail", fmt.Sprintf("status=%d err=%v", code, reqErr), time.Since(st), 0)
+				} else if d, pErr := xer.Parse(body, xer.ParseOptions{}); pErr != nil || d.HasErrors() {
+					record("api_convert_to_xer", ProfileConvert, "fail", fmt.Sprintf("roundtrip parse err=%v diags=%+v", pErr, d), time.Since(st), 1)
+				} else {
+					record("api_convert_to_xer", ProfileConvert, "pass", "", time.Since(st), 1)
+				}
+			}
+		}
+		if matchesFilter(cfg.Filter, "api_convert_to_mspdi") {
+			st := time.Now()
+			if strings.TrimSpace(cfg.APIKey) == "" {
+				record("api_convert_to_mspdi", ProfileConvert, "skip", "XERHOOK_API_KEY not set", time.Since(st), 0)
+			} else {
+				code, body, reqErr := doReq(http.MethodPost, baseURL+"/v1/convert?to=mspdi", "text/plain", raw, cfg.APIKey)
+				if reqErr != nil || code != 200 || !bytes.Contains(body, []byte("<Project")) {
+					record("api_convert_to_mspdi", ProfileConvert, "fail", fmt.Sprintf("status=%d err=%v", code, reqErr), time.Since(st), 0)
+				} else if d, pErr := xer.Parse(body, xer.ParseOptions{}); pErr != nil || d.HasErrors() {
+					record("api_convert_to_mspdi", ProfileConvert, "fail", fmt.Sprintf("roundtrip parse err=%v", pErr), time.Since(st), 1)
+				} else {
+					record("api_convert_to_mspdi", ProfileConvert, "pass", "", time.Since(st), 1)
+				}
+			}
+		}
+		if matchesFilter(cfg.Filter, "api_convert_to_json") {
+			st := time.Now()
+			if strings.TrimSpace(cfg.APIKey) == "" {
+				record("api_convert_to_json", ProfileConvert, "skip", "XERHOOK_API_KEY not set", time.Since(st), 0)
+			} else {
+				code, body, reqErr := doReq(http.MethodPost, baseURL+"/v1/convert?to=json", "text/plain", raw, cfg.APIKey)
+				var out struct {
+					Schema string `json:"schema"`
+				}
+				_ = json.Unmarshal(body, &out)
+				if reqErr != nil || code != 200 || out.Schema != "xerhook.schedule/v1" {
+					record("api_convert_to_json", ProfileConvert, "fail", fmt.Sprintf("status=%d schema=%s err=%v", code, out.Schema, reqErr), time.Since(st), 0)
+				} else {
+					record("api_convert_to_json", ProfileConvert, "pass", "", time.Since(st), 1)
+				}
 			}
 		}
 	}

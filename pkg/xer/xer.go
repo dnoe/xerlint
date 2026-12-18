@@ -49,7 +49,7 @@ func Parse(raw []byte, opts ParseOptions) (*Document, error) {
 
 func isIngestedTable(name string) bool {
 	switch name {
-	case "CURRTYPE", "PROJECT", "PROJWBS", "CALENDAR",
+	case "CURRTYPE", "PROJECT", "PROJWBS", "WBSMEMO", "CALENDAR",
 		"TASK", "TASKMEMO", "TASKPRED", "RSRC", "TASKRSRC",
 		"ACTVTYPE", "ACTVCODE", "TASKACTV", "UDFTYPE", "UDFVALUE":
 		return true
@@ -706,6 +706,15 @@ func (d *Document) ingestRow(table string, line int, colIdx map[string]int, row 
 			Text:       colGet(colIdx, row, "task_memo"),
 		})
 
+	case "WBSMEMO":
+		d.WBSMemos = append(d.WBSMemos, WBSMemo{
+			MemoID:     colGet(colIdx, row, "wbs_memo_id"),
+			WBSID:      colGet(colIdx, row, "wbs_id"),
+			MemoTypeID: colGet(colIdx, row, "memo_type_id"),
+			ProjID:     colGet(colIdx, row, "proj_id"),
+			Text:       colGet(colIdx, row, "wbs_memo"),
+		})
+
 	case "TASKPRED":
 		tpid := colGet(colIdx, row, "task_pred_id")
 		lag := d.parseHoursField(line, table, tpid, "lag_hr_cnt", colGet(colIdx, row, "lag_hr_cnt"))
@@ -736,6 +745,9 @@ func (d *Document) ingestRow(table string, line int, colIdx map[string]int, row 
 			ShortName:     colGet(colIdx, row, "rsrc_short_name"),
 			Type:          colGet(colIdx, row, "rsrc_type"),
 			Email:         colGet(colIdx, row, "email_addr"),
+			EmployeeCode:  colGet(colIdx, row, "employee_code"),
+			Phone:         colGet(colIdx, row, "phone_num"),
+			Notes:         colGet(colIdx, row, "rsrc_notes"),
 			DefQtyPerHrE4: dq,
 		})
 

@@ -20,10 +20,26 @@ func ValidateDocument(doc *Document) {
 	}
 
 	wbsSet := make(map[string]bool, len(doc.WBS))
+	wbsParent := make(map[string]string, len(doc.WBS))
+	wbsProjNode := make(map[string]bool, len(doc.WBS))
 	for _, w := range doc.WBS {
-		if w.WBSID != "" {
-			wbsSet[w.WBSID] = true
+		if w.WBSID == "" {
+			continue
 		}
+		if wbsSet[w.WBSID] {
+			doc.appendDiagnostic(Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_DUPLICATE_WBS_ID",
+				Table:    "PROJWBS",
+				RecordID: w.WBSID,
+				Field:    "wbs_id",
+				Message:  fmt.Sprintf("duplicate wbs_id %q", w.WBSID),
+			})
+			continue
+		}
+		wbsSet[w.WBSID] = true
+		wbsParent[w.WBSID] = w.ParentWBSID
+		wbsProjNode[w.WBSID] = w.ProjNode
 	}
 	for _, w := range doc.WBS {
 		if w.ParentWBSID != "" && !wbsSet[w.ParentWBSID] && !w.ProjNode {
@@ -35,6 +51,58 @@ func ValidateDocument(doc *Document) {
 				Field:    "parent_wbs_id",
 				Message:  fmt.Sprintf("WBS %q (%s) references missing parent_wbs_id %s", w.Name, w.WBSID, w.ParentWBSID),
 			})
+		}
+	}
+
+	// Detect self-parent and multi-node WBS hierarchy cycles using 3-color traversal.
+	const (
+		wbsUnvisited = 0
+		wbsVisiting  = 1
+		wbsVisited   = 2
+	)
+	wbsColor := make(map[string]int, len(wbsSet))
+	emittedWBSCycle := make(map[string]bool)
+	for _, w := range doc.WBS {
+		id := w.WBSID
+		if id == "" || wbsColor[id] != wbsUnvisited {
+			continue
+		}
+		var path []string
+		pathIdx := make(map[string]int)
+		cur := id
+		for cur != "" && wbsSet[cur] && wbsColor[cur] == wbsUnvisited {
+			wbsColor[cur] = wbsVisiting
+			pathIdx[cur] = len(path)
+			path = append(path, cur)
+			next := wbsParent[cur]
+			if wbsProjNode[cur] && next != cur {
+				next = ""
+			}
+			if next == "" || !wbsSet[next] {
+				break
+			}
+			if wbsColor[next] == wbsVisiting {
+				cycleStart := pathIdx[next]
+				cycleNodes := path[cycleStart:]
+				sort.Strings(cycleNodes)
+				key := strings.Join(cycleNodes, "\x00")
+				if !emittedWBSCycle[key] {
+					emittedWBSCycle[key] = true
+					doc.appendDiagnostic(Diagnostic{
+						Severity: SeverityError,
+						Code:     "ERR_WBS_CYCLE",
+						Table:    "PROJWBS",
+						RecordID: next,
+						Field:    "parent_wbs_id",
+						Message:  fmt.Sprintf("WBS hierarchy cycle detected involving %s", strings.Join(cycleNodes, ", ")),
+					})
+				}
+				break
+			}
+			cur = next
+		}
+		for _, node := range path {
+			wbsColor[node] = wbsVisited
 		}
 	}
 
@@ -57,7 +125,19 @@ func ValidateDocument(doc *Document) {
 
 	for _, t := range doc.Tasks {
 		if t.TaskID != "" {
-			taskByID[t.TaskID] = t
+			if _, exists := taskByID[t.TaskID]; exists {
+				doc.appendDiagnostic(Diagnostic{
+					Severity: SeverityError,
+					Code:     "ERR_DUPLICATE_TASK_ID",
+					Line:     t.Line,
+					Table:    "TASK",
+					RecordID: t.TaskID,
+					Field:    "task_id",
+					Message:  fmt.Sprintf("duplicate task_id %q", t.TaskID),
+				})
+			} else {
+				taskByID[t.TaskID] = t
+			}
 		}
 		if t.TaskCode != "" {
 			key := t.ProjID + "\x00" + t.TaskCode

@@ -656,3 +656,69 @@ func TestMultilinePercentRAllTablesAndCleanStreamLargePOBS(t *testing.T) {
 		t.Fatalf("unexpected CleanXERStream report: %+v", rep)
 	}
 }
+
+func TestNIT1114AndNIT1109WBSCyclesDupPKsDurationSaturationAndPIIFields(t *testing.T) {
+	// 1. Self-loop + 2-node WBS cycle + duplicate wbs_id + duplicate task_id + WBSMEMO + RSRC PII columns
+	xerIn := "ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\n%R\t1\tWBS-CYC\n" +
+		"%T\tPROJWBS\n%F\twbs_id\tproj_id\tparent_wbs_id\twbs_short_name\twbs_name\tseq_num\tproj_node_flag\n" +
+		"%R\t10\t1\t10\tSELF\tSelf Loop\t1\tN\n" +
+		"%R\t20\t1\t21\tC1\tCycle A\t2\tN\n" +
+		"%R\t21\t1\t20\tC2\tCycle B\t3\tN\n" +
+		"%R\t20\t1\t\tC1DUP\tDuplicate WBS\t4\tN\n" +
+		"%T\tWBSMEMO\n%F\twbs_memo_id\twbs_id\tmemo_type_id\tproj_id\twbs_memo\n" +
+		"%R\t1\t10\t5\t1\tNotebook text for WBS 10\n" +
+		"%T\tRSRC\n%F\trsrc_id\trsrc_name\trsrc_short_name\temail_addr\temployee_code\tphone_num\trsrc_notes\n" +
+		"%R\t1\tAlice Smith\tAS\talice@example.com\tEMP-123\t412-555-0100\tInternal resource note\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\twbs_id\ttask_code\ttask_name\ttask_type\tstatus_code\n" +
+		"%R\t100\t1\t10\tA100\tFirst Task\tTT_Task\tTK_NotStart\n" +
+		"%R\t100\t1\t10\tA101\tDuplicate Task ID\tTT_Task\tTK_NotStart\n" +
+		"%E\n"
+
+	doc, err := Parse([]byte(xerIn), ParseOptions{})
+	if err != nil {
+		t.Fatalf("Parse error: %v", err)
+	}
+	hasCode := func(code string) bool {
+		for _, dg := range doc.Diagnostics {
+			if dg.Code == code {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range []string{"ERR_DUPLICATE_WBS_ID", "ERR_DUPLICATE_TASK_ID", "ERR_WBS_CYCLE"} {
+		if !hasCode(want) {
+			t.Fatalf("expected diagnostic %s, got %+v", want, doc.Diagnostics)
+		}
+	}
+	wbsCycles := 0
+	for _, dg := range doc.Diagnostics {
+		if dg.Code == "ERR_WBS_CYCLE" {
+			wbsCycles++
+		}
+	}
+	if wbsCycles < 2 {
+		t.Fatalf("expected >=2 distinct WBS cycles (self-loop + 2-node cycle), got %d (%+v)", wbsCycles, doc.Diagnostics)
+	}
+	if len(doc.WBSMemos) != 1 || doc.WBSMemos[0].Text != "Notebook text for WBS 10" {
+		t.Fatalf("expected WBSMEMO ingested, got %+v", doc.WBSMemos)
+	}
+	if len(doc.Resources) != 1 || doc.Resources[0].EmployeeCode != "EMP-123" || doc.Resources[0].Phone != "412-555-0100" || doc.Resources[0].Notes != "Internal resource note" {
+		t.Fatalf("expected RSRC PII columns ingested, got %+v", doc.Resources)
+	}
+
+	// 2. ISO-8601 duration saturation on extreme values (never overflow negative)
+	if mins := parseISO8601DurationMinutes("P100000000000W"); mins <= 0 {
+		t.Fatalf("expected positive saturated duration for P100000000000W, got %d", mins)
+	}
+	if mins := parseISO8601DurationMinutes("P99999999999999999999W"); mins <= 0 {
+		t.Fatalf("expected positive saturated duration for overflow decimal, got %d", mins)
+	}
+
+	// 3. PMXML <APIBusinessObjects> returns ErrUnknownDialect with clear XerHook API hint
+	_, pmErr := Parse([]byte(`<?xml version="1.0"?><APIBusinessObjects></APIBusinessObjects>`), ParseOptions{})
+	if !errors.Is(pmErr, ErrUnknownDialect) || !strings.Contains(pmErr.Error(), "XerHook") {
+		t.Fatalf("expected ErrUnknownDialect mentioning XerHook API for PMXML, got %v", pmErr)
+	}
+}

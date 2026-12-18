@@ -370,3 +370,58 @@ func TestNIT1110DCMA12SideBranchLateOnlyEarlyPinningAndMixedCalendars(t *testing
 		t.Fatalf("expected 11d 8h/d path (C8) to be critical over 10d 10h/d (C10) and pass CPT, got %+v", mMix)
 	}
 }
+
+func TestNIT1111IntermediateUnlinkedMilestonesFailDCMA01(t *testing.T) {
+	sched := "ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\tlast_recalc_date\n%R\t1\tMS\t2026-11-01 08:00\n" +
+		"%T\tCALENDAR\n%F\tclndr_id\tdefault_flag\tclndr_name\tday_hr_cnt\tclndr_data\n%R\t1\tY\t8h\t8.0\t\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\twbs_id\tclndr_id\ttask_code\ttask_name\ttask_type\tstatus_code\ttarget_drtn_hr_cnt\tremain_drtn_hr_cnt\ttotal_float_hr_cnt\tearly_start_date\tearly_end_date\n" +
+		"%R\t1\t1\t1\t1\tM0\tProject Start\tTT_Mile\tTK_NotStart\t0\t0\t0\t2026-11-02 08:00\t2026-11-02 08:00\n" +
+		"%R\t2\t1\t1\t1\tA1\tExcavate\tTT_Task\tTK_NotStart\t40\t40\t0\t2026-11-02 08:00\t2026-11-06 17:00\n" +
+		"%R\t3\t1\t1\t1\tM_MID1\tDangling Mid Start Mile\tTT_Mile\tTK_NotStart\t0\t0\t0\t2026-11-04 08:00\t2026-11-04 08:00\n" +
+		"%R\t4\t1\t1\t1\tM_MID2\tDangling Mid Finish Mile\tTT_FinMile\tTK_NotStart\t0\t0\t0\t2026-11-05 17:00\t2026-11-05 17:00\n" +
+		"%R\t5\t1\t1\t1\tMF\tProject Finish\tTT_FinMile\tTK_NotStart\t0\t0\t0\t2026-11-06 17:00\t2026-11-06 17:00\n" +
+		"%T\tTASKPRED\n%F\ttask_pred_id\ttask_id\tpred_task_id\tproj_id\tpred_type\tlag_hr_cnt\n" +
+		"%R\t1\t2\t1\t1\tPR_FS\t0\n" +
+		"%R\t2\t3\t1\t1\tPR_FS\t0\n" + // M_MID1 has pred M0? Wait: no, give M_MID1 NO pred and give it succ MF!
+		"%R\t3\t5\t2\t1\tPR_FS\t0\n%E\n"
+
+	// Give M_MID1 no pred (has succ A1), M_MID2 no succ (has pred M0).
+	sched = "ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\tlast_recalc_date\n%R\t1\tMS\t2026-11-01 08:00\n" +
+		"%T\tCALENDAR\n%F\tclndr_id\tdefault_flag\tclndr_name\tday_hr_cnt\tclndr_data\n%R\t1\tY\t8h\t8.0\t\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\twbs_id\tclndr_id\ttask_code\ttask_name\ttask_type\tstatus_code\ttarget_drtn_hr_cnt\tremain_drtn_hr_cnt\ttotal_float_hr_cnt\tearly_start_date\tearly_end_date\n" +
+		"%R\t1\t1\t1\t1\tM0\tProject Start\tTT_Mile\tTK_NotStart\t0\t0\t0\t2026-11-02 08:00\t2026-11-02 08:00\n" +
+		"%R\t2\t1\t1\t1\tA1\tExcavate\tTT_Task\tTK_NotStart\t40\t40\t0\t2026-11-02 08:00\t2026-11-06 17:00\n" +
+		"%R\t3\t1\t1\t1\tM_MID1\tDangling Mid Start Mile\tTT_Mile\tTK_NotStart\t0\t0\t0\t2026-11-04 08:00\t2026-11-04 08:00\n" +
+		"%R\t4\t1\t1\t1\tM_MID2\tDangling Mid Finish Mile\tTT_FinMile\tTK_NotStart\t0\t0\t0\t2026-11-05 17:00\t2026-11-05 17:00\n" +
+		"%R\t5\t1\t1\t1\tMF\tProject Finish\tTT_FinMile\tTK_NotStart\t0\t0\t0\t2026-11-06 17:00\t2026-11-06 17:00\n" +
+		"%T\tTASKPRED\n%F\ttask_pred_id\ttask_id\tpred_task_id\tproj_id\tpred_type\tlag_hr_cnt\n" +
+		"%R\t1\t2\t1\t1\tPR_FS\t0\n" + // M0 -> A1
+		"%R\t2\t2\t3\t1\tPR_FS\t0\n" + // M_MID1 -> A1 (M_MID1 has NO pred!)
+		"%R\t3\t4\t1\t1\tPR_FS\t0\n" + // M0 -> M_MID2 (M_MID2 has NO succ!)
+		"%R\t4\t5\t2\t1\tPR_FS\t0\n%E\n" // A1 -> MF
+
+	doc, err := xer.Parse([]byte(sched), xer.ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := Assess(doc, DefaultOptions())
+	var m1 Metric
+	for _, m := range rep.Metrics {
+		if m.ID == "DCMA-01" {
+			m1 = m
+			break
+		}
+	}
+	if m1.Pass || m1.Numerator != 2 {
+		t.Fatalf("expected M_MID1 and M_MID2 to be flagged by DCMA-01 (numerator=2, pass=false), got %+v", m1)
+	}
+	for _, bad := range []string{"M0", "MF"} {
+		for _, off := range m1.OffendingTaskCodes {
+			if off == bad {
+				t.Fatalf("project start/finish milestone %s should remain exempted: %+v", bad, m1)
+			}
+		}
+	}
+}

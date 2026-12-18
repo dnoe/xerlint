@@ -3,7 +3,7 @@
   "name": "io.github.dnoe/xerlint",
   "title": "XerLint (Primavera P6 .xer)",
   "description": "Primavera P6 .xer linter, POBS cleaner, DCMA 14-point auditor & PII redactor MCP server.",
-  "version": "0.1.2",
+  "version": "0.1.4",
   "websiteUrl": "https://xerhook.dev",
   "repository": {
     "url": "https://github.com/dnoe/xerlint",
@@ -12,7 +12,7 @@
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/dnoe/xerlint:0.1.2",
+      "identifier": "ghcr.io/dnoe/xerlint:0.1.4",
       "runtimeHint": "docker",
       "transport": {
         "type": "stdio"

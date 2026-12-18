@@ -14,7 +14,7 @@ const (
 )
 
 var (
-	ErrUnknownDialect   = errors.New("unknown or unsupported schedule format (expected Primavera P6 ERMHDR .xer or MS Project MSPDI .xml)")
+	ErrUnknownDialect   = errors.New("unknown or unsupported schedule format (offline xerlint supports Primavera P6 ERMHDR .xer and MS Project MSPDI .xml; PMXML <APIBusinessObjects> is supported via XerHook API)")
 	ErrXMLDTDProhibited = errors.New("prohibited XML DOCTYPE or ENTITY declaration rejected at byte 0")
 	ErrTooLarge         = errors.New("schedule payload exceeds maximum size or record limits")
 )
@@ -219,6 +219,9 @@ type Resource struct {
 	ShortName     string `json:"short_name"`
 	Type          string `json:"type,omitempty"` // RT_Labor, RT_Mat, RT_Equip
 	Email         string `json:"email,omitempty"`
+	EmployeeCode  string `json:"employee_code,omitempty"`
+	Phone         string `json:"phone_num,omitempty"`
+	Notes         string `json:"rsrc_notes,omitempty"`
 	DefQtyPerHrE4 int64  `json:"def_qty_per_hr_e4"`
 }
 
@@ -283,6 +286,14 @@ type TaskMemo struct {
 	Text       string `json:"task_memo,omitempty"`
 }
 
+type WBSMemo struct {
+	MemoID     string `json:"wbs_memo_id,omitempty"`
+	WBSID      string `json:"wbs_id,omitempty"`
+	MemoTypeID string `json:"memo_type_id,omitempty"`
+	ProjID     string `json:"proj_id,omitempty"`
+	Text       string `json:"wbs_memo,omitempty"`
+}
+
 type Document struct {
 	Dialect           Dialect            `json:"dialect"`
 	RawBytes          int                `json:"raw_bytes"`
@@ -296,6 +307,7 @@ type Document struct {
 	Calendars         []Calendar         `json:"calendars,omitempty"`
 	Tasks             []Task             `json:"tasks,omitempty"`
 	TaskMemos         []TaskMemo         `json:"task_memos,omitempty"`
+	WBSMemos          []WBSMemo          `json:"wbs_memos,omitempty"`
 	Predecessors      []Predecessor      `json:"predecessors,omitempty"`
 	Resources         []Resource         `json:"resources,omitempty"`
 	TaskResources     []TaskResource     `json:"task_resources,omitempty"`

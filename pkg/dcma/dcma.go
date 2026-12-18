@@ -260,6 +260,77 @@ func Assess(doc *xer.Document, opts Options) Report {
 		primaryRsrcAssignments++
 	}
 
+	// NIT-1111: Identify at most one project start milestone (earliest TT_Mile)
+	// and one project finish milestone (latest TT_FinMile) per primary project
+	// to exempt from DCMA-01 predecessor/successor requirements, so intermediate
+	// unlinked milestones are flagged properly.
+	startTimeFor := func(t *xer.Task) *time.Time {
+		if t.EarlyStartTime != nil {
+			return t.EarlyStartTime
+		}
+		if t.TargetStartTime != nil {
+			return t.TargetStartTime
+		}
+		return t.ActualStartTime
+	}
+	finishTimeFor := func(t *xer.Task) *time.Time {
+		if t.EarlyEndTime != nil {
+			return t.EarlyEndTime
+		}
+		if t.TargetEndTime != nil {
+			return t.TargetEndTime
+		}
+		return t.ActualEndTime
+	}
+	exemptStartMile := make(map[string]string)
+	exemptStartTime := make(map[string]*time.Time)
+	exemptFinishMile := make(map[string]string)
+	exemptFinishTime := make(map[string]*time.Time)
+	for i := range doc.Tasks {
+		t := &doc.Tasks[i]
+		if !inScope(t.ProjID) {
+			continue
+		}
+		switch t.TaskType {
+		case "TT_Mile":
+			st := startTimeFor(t)
+			curID, exists := exemptStartMile[t.ProjID]
+			curTime := exemptStartTime[t.ProjID]
+			better := !exists
+			if exists {
+				if st != nil && curTime == nil {
+					better = true
+				} else if st != nil && curTime != nil && st.Before(*curTime) {
+					better = true
+				} else if st == nil && curTime == nil && curID == "" {
+					better = true
+				}
+			}
+			if better {
+				exemptStartMile[t.ProjID] = t.TaskID
+				exemptStartTime[t.ProjID] = st
+			}
+		case "TT_FinMile":
+			ft := finishTimeFor(t)
+			_, exists := exemptFinishMile[t.ProjID]
+			curTime := exemptFinishTime[t.ProjID]
+			better := !exists
+			if exists {
+				if ft != nil && curTime == nil {
+					better = true
+				} else if ft != nil && curTime != nil && (ft.After(*curTime) || ft.Equal(*curTime)) {
+					better = true
+				} else if ft == nil && curTime == nil {
+					better = true
+				}
+			}
+			if better {
+				exemptFinishMile[t.ProjID] = t.TaskID
+				exemptFinishTime[t.ProjID] = ft
+			}
+		}
+	}
+
 	var incompleteNonWBS, incompleteLogicEligible, incompleteNonMilestone, incompleteNoRsrc int64
 	var openEnds, hardCstr, highFloat, negFloat, highDur, invalidDates int64
 	var missedTasks, baselineDue, baselineTotal int64
@@ -343,8 +414,8 @@ func Assess(doc *xer.Document, opts Options) Report {
 		// Incomplete checks
 		incompleteNonWBS++
 		if !isSummaryOrLOE(t.TaskType) {
-			missingPred := !hasPred[t.TaskID] && t.TaskType != "TT_Mile"
-			missingSucc := !hasSucc[t.TaskID] && t.TaskType != "TT_FinMile"
+			missingPred := !hasPred[t.TaskID] && !(t.TaskType == "TT_Mile" && exemptStartMile[t.ProjID] == t.TaskID)
+			missingSucc := !hasSucc[t.TaskID] && !(t.TaskType == "TT_FinMile" && exemptFinishMile[t.ProjID] == t.TaskID)
 			if missingPred || missingSucc {
 				openEnds++
 				openEndCodes = appendLimited(openEndCodes, t.TaskCode)

@@ -3,8 +3,10 @@ package xer
 import (
 	"bytes"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -302,6 +304,9 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 			name := el.Name.Local
 			if len(stack) == 0 {
 				if name != "Project" {
+					if strings.EqualFold(name, "APIBusinessObjects") {
+						return nil, fmt.Errorf("%w: PMXML <APIBusinessObjects> is supported via XerHook API rather than offline xerlint", ErrUnknownDialect)
+					}
 					return nil, ErrUnknownDialect
 				}
 				sawProjectRoot = true
@@ -1027,6 +1032,26 @@ func normalizeMSPDate(raw string) (string, *time.Time) {
 	return t.UTC().Format("2006-01-02 15:04"), &t
 }
 
+func mulSatInt64(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
+func addSatInt64(a, b int64) int64 {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
 func parseISO8601DurationMinutes(raw string) int64 {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -1062,30 +1087,41 @@ func parseISO8601DurationMinutes(raw string) int64 {
 		}
 		vE4, err := ParseScaledInt64(tok, 4)
 		if err != nil {
+			if errors.Is(err, ErrDecimalOverflow) {
+				totalMinE4 = math.MaxInt64
+			}
+			continue
+		}
+		if vE4 < 0 {
 			continue
 		}
 		switch c {
 		case 'W':
 			if !inTime {
-				totalMinE4 += vE4 * 7 * 24 * 60
+				totalMinE4 = addSatInt64(totalMinE4, mulSatInt64(vE4, 7*24*60))
 			}
 		case 'D':
 			if !inTime {
-				totalMinE4 += vE4 * 24 * 60
+				totalMinE4 = addSatInt64(totalMinE4, mulSatInt64(vE4, 24*60))
 			}
 		case 'H':
-			totalMinE4 += vE4 * 60
+			totalMinE4 = addSatInt64(totalMinE4, mulSatInt64(vE4, 60))
 		case 'M':
 			if inTime {
-				totalMinE4 += vE4
+				totalMinE4 = addSatInt64(totalMinE4, vE4)
 			}
 		case 'S':
 			if inTime {
-				totalMinE4 += vE4 / 60
+				totalMinE4 = addSatInt64(totalMinE4, vE4/60)
 			}
 		}
 	}
-	total := (totalMinE4 + 5000) / 10000
+	var total int64
+	if totalMinE4 > math.MaxInt64-5000 {
+		total = totalMinE4 / 10000
+	} else {
+		total = (totalMinE4 + 5000) / 10000
+	}
 	if neg {
 		return -total
 	}
