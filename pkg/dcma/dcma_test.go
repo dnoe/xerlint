@@ -102,8 +102,8 @@ func TestZeroToleranceAndStrictDCMA14(t *testing.T) {
 	if byID["DCMA-12"].Denominator != 600*600 {
 		t.Fatalf("expected 10h calendar CPT denominator %d, got %d", 600*600, byID["DCMA-12"].Denominator)
 	}
-	if byID["DCMA-12"].Pass {
-		t.Fatalf("expected CPT to fail when critical path carries hard constraints, got %+v", byID["DCMA-12"])
+	if !byID["DCMA-12"].Pass {
+		t.Fatalf("expected late-only CS_MSOB on critical path not to block forward-pass CPT, got %+v", byID["DCMA-12"])
 	}
 
 	// Verify downstream CS_MFO constraint blocks CPT even when selected activity is unconstrained.
@@ -162,13 +162,26 @@ func TestTKActiveDCMA09CSMEOBMultiProjectLOEAndDesktopMSPDI(t *testing.T) {
 		t.Fatalf("expected TT_LOE excluded from baseline metrics so baselineDue=0, got m11=%+v m14=%+v", byID["DCMA-11"], byID["DCMA-14"])
 	}
 
-	// Switch CS_MEOA -> CS_MEOB (Finish On or Before = hard constraint) -> DCMA-05 and DCMA-12 must fail.
+	// Switch CS_MEOA -> CS_MEOB (Finish On or Before = late-only hard constraint) -> DCMA-05 fails, DCMA-12 passes.
 	hardMEOB := strings.Replace(multi, "CS_MEOA", "CS_MEOB", 1)
 	dHard, _ := xer.Parse([]byte(hardMEOB), xer.ParseOptions{})
 	rHard := Assess(dHard, DefaultOptions())
 	for _, m := range rHard.Metrics {
+		if m.ID == "DCMA-05" && m.Pass {
+			t.Fatalf("expected CS_MEOB to be treated as hard constraint and fail DCMA-05, got %+v", m)
+		}
+		if m.ID == "DCMA-12" && !m.Pass {
+			t.Fatalf("expected late-only CS_MEOB not to block forward-pass DCMA-12 CPT, got %+v", m)
+		}
+	}
+
+	// Switch CS_MEOA -> CS_MEO (Finish On = early-pinning hard constraint) -> BOTH DCMA-05 and DCMA-12 must fail.
+	hardMEO := strings.Replace(multi, "CS_MEOA", "CS_MEO", 1)
+	dMEO, _ := xer.Parse([]byte(hardMEO), xer.ParseOptions{})
+	rMEO := Assess(dMEO, DefaultOptions())
+	for _, m := range rMEO.Metrics {
 		if (m.ID == "DCMA-05" || m.ID == "DCMA-12") && m.Pass {
-			t.Fatalf("expected CS_MEOB to be treated as hard constraint and fail %s, got %+v", m.ID, m)
+			t.Fatalf("expected CS_MEO to be treated as early-pinning hard constraint and fail %s, got %+v", m.ID, m)
 		}
 	}
 
@@ -277,5 +290,83 @@ func TestDCMA12RelationAwareBackwardWalkAndTaskCalendarDenominator(t *testing.T)
 	// P1 uses calendar 2 (10h/day = 600 min/day), so Denominator must be 600*600 = 360000!
 	if !m12SF.Pass || m12SF.Denominator != 600*600 || m12SF.Numerator != 600*600 {
 		t.Fatalf("expected PR_SF + 0-dur milestone walk to pick P1 (cal=2, 600m/d => 360000), got %+v", m12SF)
+	}
+}
+
+func TestNIT1110DCMA12SideBranchLateOnlyEarlyPinningAndMixedCalendars(t *testing.T) {
+	metric12 := func(rep Report) Metric {
+		for _, m := range rep.Metrics {
+			if m.ID == "DCMA-12" {
+				return m
+			}
+		}
+		t.Fatal("DCMA-12 missing")
+		return Metric{}
+	}
+
+	// 1. Non-critical side branch with CS_MEO (early-pinning) & 100d float reachable from bestID must NOT fail DCMA-12.
+	sideBranch := "ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\tlast_recalc_date\n%R\t1\tSB\t2026-11-01 08:00\n" +
+		"%T\tCALENDAR\n%F\tclndr_id\tdefault_flag\tclndr_name\tday_hr_cnt\tclndr_data\n%R\t1\tY\t8h\t8.0\t\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\twbs_id\tclndr_id\ttask_code\ttask_name\ttask_type\tstatus_code\ttarget_drtn_hr_cnt\tremain_drtn_hr_cnt\ttotal_float_hr_cnt\tcstr_type\tdriving_path_flag\n" +
+		"%R\t1\t1\t1\t1\tMOB\tMobilize\tTT_Task\tTK_NotStart\t80\t80\t0\t\tY\n" +
+		"%R\t2\t1\t1\t1\tCRIT\tCritical Main\tTT_Task\tTK_NotStart\t1000\t1000\t0\t\tY\n" +
+		"%R\t3\t1\t1\t1\tSIDE\tSide Pinned\tTT_Task\tTK_NotStart\t80\t80\t800\tCS_MEO\tN\n" +
+		"%T\tTASKPRED\n%F\ttask_pred_id\ttask_id\tpred_task_id\tproj_id\tpred_type\tlag_hr_cnt\n" +
+		"%R\t1\t2\t1\t1\tPR_FS\t0\n" +
+		"%R\t2\t3\t1\t1\tPR_FS\t0\n%E\n"
+	dSide, err := xer.Parse([]byte(sideBranch), xer.ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mSide := metric12(Assess(dSide, DefaultOptions()))
+	if !mSide.Pass {
+		t.Fatalf("expected DCMA-12 pass when only non-critical side branch has CS_MEO, got %+v", mSide)
+	}
+
+	// 2. Late-only constraints on critical path pass DCMA-12 while failing DCMA-05.
+	for _, cType := range []string{"CS_MSOB", "CS_MEOB", "CS_SNLT", "CS_FNLT"} {
+		lateSched := strings.Replace(sideBranch, "\tCS_MEO\tN", "\t\tN", 1)
+		lateSched = strings.Replace(lateSched, "\t\tY\n%R\t3", "\t"+cType+"\tY\n%R\t3", 1)
+		dLate, err := xer.Parse([]byte(lateSched), xer.ParseOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		repLate := Assess(dLate, DefaultOptions())
+		if m12 := metric12(repLate); !m12.Pass {
+			t.Fatalf("expected late-only constraint %s not to block DCMA-12, got %+v", cType, m12)
+		}
+	}
+
+	// 3. Downstream early-pinning constraints on critical path fail DCMA-12.
+	for _, cType := range []string{"CS_MSO", "CS_MANDSTART", "CS_MFO", "CS_MANDFIN", "CS_MEO"} {
+		pinSched := strings.Replace(sideBranch, "\tCS_MEO\tN", "\t\tN", 1)
+		pinSched = strings.Replace(pinSched, "\t\tY\n%R\t3", "\t"+cType+"\tY\n%R\t3", 1)
+		dPin, err := xer.Parse([]byte(pinSched), xer.ParseOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m12 := metric12(Assess(dPin, DefaultOptions())); m12.Pass {
+			t.Fatalf("expected early-pinning constraint %s on critical path to fail DCMA-12, got %+v", cType, m12)
+		}
+	}
+
+	// 4. Mixed calendars: 10d * 10h/d (6000 min) in parallel with 11d * 8h/d (5280 min).
+	// Critical path MUST be the 11-day 8h/d task (C8), NOT the 10-day 10h/d task (C10).
+	mixedCal := "ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\tlast_recalc_date\n%R\t1\tMIX\t2026-11-01 08:00\n" +
+		"%T\tCALENDAR\n%F\tclndr_id\tdefault_flag\tclndr_name\tday_hr_cnt\tclndr_data\n" +
+		"%R\t1\tY\t8h\t8.0\t\n" +
+		"%R\t2\tN\t10h\t10.0\t\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\twbs_id\tclndr_id\ttask_code\ttask_name\ttask_type\tstatus_code\ttarget_drtn_hr_cnt\tremain_drtn_hr_cnt\ttotal_float_hr_cnt\tdriving_path_flag\n" +
+		"%R\t1\t1\t1\t2\tC10\tTen Days Ten Hr\tTT_Task\tTK_NotStart\t100\t100\t8\tN\n" +
+		"%R\t2\t1\t1\t1\tC8\tEleven Days Eight Hr\tTT_Task\tTK_NotStart\t88\t88\t0\tN\n%E\n"
+	dMix, err := xer.Parse([]byte(mixedCal), xer.ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mMix := metric12(Assess(dMix, DefaultOptions()))
+	if !mMix.Pass || !strings.Contains(mMix.Summary, "CPT on C8:") {
+		t.Fatalf("expected 11d 8h/d path (C8) to be critical over 10d 10h/d (C10) and pass CPT, got %+v", mMix)
 	}
 }

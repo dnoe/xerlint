@@ -122,6 +122,8 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 		case "PROJWBS":
 			redactCol("wbs_name", "WBS")
 			redactCol("wbs_short_name", "W")
+			zeroCostCol("orig_cost")
+			zeroCostCol("indep_remain_total_cost")
 		case "CALENDAR":
 			redactCol("clndr_name", "CAL")
 		case "TASK":
@@ -170,14 +172,37 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			redactCol("private_loc", "PATH")
 		case "TASKMEMO":
 			redactCol("task_memo", "MEMO")
+		case "WBSMEMO":
+			redactCol("wbs_memo", "WMEMO")
+		case "USERS":
+			redactCol("user_name", "USR")
+			redactCol("actual_name", "NAME")
+			redactCol("email_addr", "EMAIL")
+			redactCol("phone_no", "PHN")
 		case "TASKRSRC":
 			zeroCostCol("target_cost")
 			zeroCostCol("remain_cost")
 			zeroCostCol("act_reg_cost")
 			zeroCostCol("act_ot_cost")
+			zeroCostCol("act_this_per_cost")
 			zeroCostCol("cost_per_qty")
 		case "RSRCRATE":
 			zeroCostCol("cost_per_qty")
+			zeroCostCol("cost_per_qty2")
+			zeroCostCol("cost_per_qty3")
+			zeroCostCol("cost_per_qty4")
+			zeroCostCol("cost_per_qty5")
+		case "TRSRCFIN":
+			zeroCostCol("act_cost")
+			zeroCostCol("bcwp")
+			zeroCostCol("perfm_cost")
+			zeroCostCol("sched_cost")
+			zeroCostCol("act_reg_cost")
+			zeroCostCol("act_ot_cost")
+			zeroCostCol("remain_cost")
+			zeroCostCol("target_cost")
+		case "PROJFUND":
+			zeroCostCol("fund_cost")
 		case "PROJCOST":
 			redactCol("cost_name", "COST")
 			redactCol("cost_descr", "COSTD")
@@ -186,6 +211,8 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			zeroCostCol("target_cost")
 			zeroCostCol("act_cost")
 			zeroCostCol("remain_cost")
+			zeroCostCol("act_this_per_cost")
+			zeroCostCol("cost_per_qty")
 		}
 
 		out.WriteString("%R\t")
@@ -208,17 +235,36 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 		if !sawHeader && strings.HasPrefix(line, "ERMHDR\t") {
 			sawHeader = true
 			parts := strings.Split(line, "\t")
-			if len(parts) > 4 && parts[4] != "" {
-				parts[4] = "anon-user"
-				sum.StringsRedacted++
-			}
-			if len(parts) > 5 && parts[5] != "" {
-				parts[5] = "ANONDB"
-				sum.StringsRedacted++
-			}
-			if len(parts) > 6 && parts[6] != "" {
-				parts[6] = "Anon User"
-				sum.StringsRedacted++
+			if len(parts) >= 9 {
+				if parts[4] != "" {
+					parts[4] = "anon-user"
+					sum.StringsRedacted++
+				}
+				if parts[5] != "" {
+					parts[5] = "Anon User"
+					sum.StringsRedacted++
+				}
+				if parts[6] != "" {
+					parts[6] = "ANONDB"
+					sum.StringsRedacted++
+				}
+				if parts[7] != "" {
+					parts[7] = "ANON"
+					sum.StringsRedacted++
+				}
+			} else {
+				if len(parts) > 4 && parts[4] != "" {
+					parts[4] = "anon-user"
+					sum.StringsRedacted++
+				}
+				if len(parts) > 5 && parts[5] != "" {
+					parts[5] = "ANONDB"
+					sum.StringsRedacted++
+				}
+				if len(parts) > 6 && parts[6] != "" {
+					parts[6] = "Anon User"
+					sum.StringsRedacted++
+				}
 			}
 			out.WriteString(strings.Join(parts, "\t"))
 			out.WriteByte('\n')

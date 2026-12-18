@@ -4,7 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,5 +155,145 @@ func TestCmdCleanStreamsOver25MiBAtomicFile(t *testing.T) {
 	}
 	if strings.Contains(string(cleaned), "%T\tPOBS") || !strings.Contains(string(cleaned), "STREAM") {
 		t.Fatalf("unexpected cleaned output (%d bytes)", len(cleaned))
+	}
+}
+
+type errReaderTransport struct{}
+
+func (errReaderTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	pr, pw := io.Pipe()
+	_ = pw.CloseWithError(errors.New("simulated stream reset"))
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       pr,
+		Header:     make(http.Header),
+	}, nil
+}
+
+func TestNIT1113TrailingFlagsHostedAPIErrorsAndDCMADiagnostics(t *testing.T) {
+	// 1. Trailing flags after filename must never be ignored (redact --scrub-costs -o out.xer).
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "cost.xer")
+	outPath := filepath.Join(dir, "anon.xer")
+	raw := "ERMHDR\t22.12\t2026-11-01\tProject\tjdoe\tDB\tJane\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\tlast_recalc_date\n%R\t1\tSECRET\t2026-11-01 08:00\n" +
+		"%T\tRSRCRATE\n%F\trsrc_rate_id\trsrc_id\tcost_per_qty\tcost_per_qty2\n%R\t1\t1\t195.00\t225.00\n" +
+		"%E\n"
+	if err := os.WriteFile(inPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"redact", inPath, "--scrub-costs", "-o", outPath}, nil, &out, &errBuf, nil); code != 0 {
+		t.Fatalf("redact trailing flags failed (%d): %s", code, errBuf.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected empty stdout when -o is after filename, got %q", out.String())
+	}
+	redacted, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read redacted output: %v", err)
+	}
+	if strings.Contains(string(redacted), "195.00") || strings.Contains(string(redacted), "225.00") || strings.Contains(string(redacted), "SECRET") {
+		t.Fatalf("trailing --scrub-costs ignored; leaked cleartext: %s", string(redacted))
+	}
+
+	// Extra positional args exit 2 on file-taking commands.
+	for _, cmd := range [][]string{
+		{"redact", inPath, "extra.xer"},
+		{"check", inPath, "extra.xer"},
+		{"clean", inPath, "extra.xer"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(cmd, nil, &out, &errBuf, nil); code != 2 {
+			t.Fatalf("expected exit 2 for extra positional args on %v, got %d (%s)", cmd, code, errBuf.String())
+		}
+	}
+
+	// 2. Trailing --json on explain produces JSON.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"explain", "CS_MSO", "--json"}, nil, &out, &errBuf, nil); code != 0 {
+		t.Fatalf("explain trailing --json failed (%d): %s", code, errBuf.String())
+	}
+	var explained []map[string]any
+	if err := json.Unmarshal(out.Bytes(), &explained); err != nil || len(explained) == 0 {
+		t.Fatalf("expected JSON from explain CS_MSO --json, got %q err=%v", out.String(), err)
+	}
+
+	// 3. callHostedAPI routes non-2xx errors to stderr (not stdout / -o) and enforces read/truncation checks.
+	t.Setenv("XERHOOK_API_KEY", "xh_live_test")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("case") {
+		case "err500":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"upstream failed"}`))
+		case "err429":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"code":"ERR_SPEND_CAP_REACHED"}`))
+		case "huge":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("A"), 2048))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	out.Reset()
+	errBuf.Reset()
+	if code := callHostedAPI(srv.URL+"?case=err500", "text/plain", []byte("x"), "", &out, &errBuf, srv.Client()); code != 1 {
+		t.Fatalf("expected exit 1 on 500, got %d", code)
+	}
+	if out.Len() != 0 || !strings.Contains(errBuf.String(), "upstream failed") {
+		t.Fatalf("expected error on stderr and empty stdout, got out=%q err=%q", out.String(), errBuf.String())
+	}
+
+	srvErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"code":"ERR_SPEND_CAP_REACHED"}`))
+	}))
+	defer srvErr.Close()
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"convert", "--api", "--endpoint", srvErr.URL, "--to", "xer", inPath}, nil, &out, &errBuf, srvErr.Client()); code != 3 {
+		t.Fatalf("expected exit 3 on convert 429, got %d", code)
+	}
+	if out.Len() != 0 || !strings.Contains(errBuf.String(), "ERR_SPEND_CAP_REACHED") {
+		t.Fatalf("convert error polluted stdout or missed stderr: out=%q err=%q", out.String(), errBuf.String())
+	}
+
+	origCap := maxAPIResponseBytes
+	maxAPIResponseBytes = 1024
+	defer func() { maxAPIResponseBytes = origCap }()
+	out.Reset()
+	errBuf.Reset()
+	if code := callHostedAPI(srv.URL+"?case=huge", "text/plain", []byte("x"), "", &out, &errBuf, srv.Client()); code != 2 {
+		t.Fatalf("expected exit 2 on truncated >limit API response, got %d", code)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := callHostedAPI(srv.URL, "text/plain", []byte("x"), "", &out, &errBuf, &http.Client{Transport: errReaderTransport{}}); code != 2 {
+		t.Fatalf("expected exit 2 on HTTP body read error, got %d", code)
+	}
+
+	// 4. cmdDCMA in text mode prints ERR_* diagnostics when doc.HasErrors() causes exit 1.
+	badCycle := "ERMHDR\t22.12\t2026-11-01\tProject\tadmin\tPMDB\tAdmin\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\tlast_recalc_date\n%R\t1\tCYC\t2026-11-01 08:00\n" +
+		"%T\tCALENDAR\n%F\tclndr_id\tdefault_flag\tclndr_name\tday_hr_cnt\tclndr_data\n%R\t1\tY\t5d\t8.0\t\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\twbs_id\tclndr_id\ttask_code\ttask_name\ttask_type\tstatus_code\ttarget_drtn_hr_cnt\tremain_drtn_hr_cnt\n" +
+		"%R\t1\t1\t1\t1\tA1\tLoop 1\tTT_Task\tTK_NotStart\t8\t8\n" +
+		"%T\tTASKPRED\n%F\ttask_pred_id\ttask_id\tpred_task_id\tproj_id\tpred_type\tlag_hr_cnt\n" +
+		"%R\t1\t1\t1\t1\tPR_FS\t0\n%E\n"
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"dcma"}, strings.NewReader(badCycle), &out, &errBuf, nil); code != 1 {
+		t.Fatalf("expected exit 1 on self-loop XER, got %d", code)
+	}
+	if !strings.Contains(out.String(), "ERR_SELF_LOOP_LOGIC") {
+		t.Fatalf("expected cmdDCMA text mode to print ERR_SELF_LOOP_LOGIC, got:\n%s", out.String())
 	}
 }

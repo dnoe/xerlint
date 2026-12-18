@@ -30,6 +30,44 @@ var (
 
 const defaultAPIEndpoint = "https://api.xerhook.dev"
 
+var maxAPIResponseBytes = 64 << 20
+
+func parseFlagsPermuted(fs *flag.FlagSet, args []string) error {
+	var flags []string
+	var positionals []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			if !strings.Contains(arg, "=") {
+				name := strings.TrimLeft(arg, "-")
+				if f := fs.Lookup(name); f != nil {
+					bf, isBool := f.Value.(interface{ IsBoolFlag() bool })
+					if !isBool || !bf.IsBoolFlag() {
+						if i+1 < len(args) {
+							i++
+							flags = append(flags, args[i])
+						}
+					}
+				}
+			}
+			continue
+		}
+		positionals = append(positionals, arg)
+	}
+	ordered := make([]string, 0, len(flags)+len(positionals)+1)
+	ordered = append(ordered, flags...)
+	if len(positionals) > 0 {
+		ordered = append(ordered, "--")
+		ordered = append(ordered, positionals...)
+	}
+	return fs.Parse(ordered)
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, &http.Client{Timeout: 30 * time.Second}))
 }
@@ -120,6 +158,9 @@ func readBoundedFile(path string) ([]byte, error) {
 }
 
 func readInput(args []string, stdin io.Reader) ([]byte, error) {
+	if len(args) > 1 {
+		return nil, fmt.Errorf("unexpected extra arguments: %v (expected at most one input file)", args[1:])
+	}
 	if len(args) == 0 || args[0] == "-" {
 		data, err := io.ReadAll(io.LimitReader(stdin, int64(xer.MaxScheduleBytes)+1))
 		if err != nil {
@@ -170,7 +211,7 @@ func cmdCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "Emit JSON report")
 	repair := fs.String("repair", "", "Comma-separated repairs: mojibake,pobs,all")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsPermuted(fs, args); err != nil {
 		return 2
 	}
 	raw, err := readInput(fs.Args(), stdin)
@@ -228,7 +269,7 @@ func cmdDCMA(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "Emit JSON report")
 	reqRes := fs.Bool("require-resources", false, "Enforce DCMA-10 even if schedule has 0 resource assignments")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsPermuted(fs, args); err != nil {
 		return 2
 	}
 	raw, err := readInput(fs.Args(), stdin)
@@ -271,6 +312,13 @@ func cmdDCMA(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 			fmt.Fprintf(stdout, "  [%s] %-7s %-34s actual=%-12s target=%s\n", status, m.ID, m.Name, m.Actual, m.Target)
 		}
+		if doc.HasErrors() {
+			for _, d := range doc.Diagnostics {
+				if d.Severity == xer.SeverityError {
+					fmt.Fprintf(stdout, "  [%s] %s (line %d %s): %s\n", strings.ToUpper(string(d.Severity)), d.Code, d.Line, d.Table, d.Message)
+				}
+			}
+		}
 	}
 	if !ok {
 		return 1
@@ -285,7 +333,11 @@ func cmdClean(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	stripRisk := fs.Bool("strip-risk", false, "Strip %T RISKTYPE table")
 	repEnc := fs.Bool("repair-encoding", true, "Repair Windows-1252 bytes to UTF-8")
 	outPath := fs.String("o", "", "Output path (default stdout)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsPermuted(fs, args); err != nil {
+		return 2
+	}
+	if len(fs.Args()) > 1 {
+		fmt.Fprintf(stderr, "usage error: unexpected extra arguments: %v (expected at most one input file)\n", fs.Args()[1:])
 		return 2
 	}
 
@@ -369,7 +421,7 @@ func cmdRedact(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	scrubCosts := fs.Bool("scrub-costs", false, "Zero cost/rate fields in TASKRSRC/RSRCRATE/PROJCOST")
 	stripPOBS := fs.Bool("strip-pobs", true, "Strip %T POBS bloat table")
 	outPath := fs.String("o", "", "Output path (default stdout)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsPermuted(fs, args); err != nil {
 		return 2
 	}
 	raw, err := readInput(fs.Args(), stdin)
@@ -402,7 +454,7 @@ func cmdExplain(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("explain", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "Emit JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsPermuted(fs, args); err != nil {
 		return 2
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
@@ -438,7 +490,7 @@ func cmdParse(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClie
 	repair := fs.String("repair", "mojibake,pobs", "Repair flags")
 	endpoint := fs.String("endpoint", "", "API endpoint URL")
 	spendCap := fs.String("spend-cap", "", "Per-request spend cap USD")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsPermuted(fs, args); err != nil {
 		return 2
 	}
 	if !*useAPI {
@@ -462,7 +514,7 @@ func cmdDiff(args []string, stdout, stderr io.Writer, httpClient *http.Client) i
 	useAPI := fs.Bool("api", false, "Call hosted XerHook API")
 	endpoint := fs.String("endpoint", "", "API endpoint URL")
 	spendCap := fs.String("spend-cap", "", "Per-request spend cap USD")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsPermuted(fs, args); err != nil {
 		return 2
 	}
 	if !*useAPI {
@@ -499,7 +551,7 @@ func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpCl
 	endpoint := fs.String("endpoint", "", "API endpoint URL")
 	spendCap := fs.String("spend-cap", "", "Per-request spend cap USD")
 	outPath := fs.String("o", "", "Output file path")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsPermuted(fs, args); err != nil {
 		return 2
 	}
 	if !*useAPI {
@@ -523,7 +575,6 @@ func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpCl
 		}
 		return 0
 	}
-	_, _ = stdout.Write(buf.Bytes())
 	return code
 }
 
@@ -565,16 +616,28 @@ func callHostedAPI(reqURL, contentType string, body []byte, spendCap string, std
 		return 2
 	}
 	defer resp.Body.Close()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+	respBytes, rErr := io.ReadAll(io.LimitReader(resp.Body, int64(maxAPIResponseBytes)+1))
+	if rErr != nil {
+		fmt.Fprintf(stderr, "http read error: %v\n", rErr)
+		return 2
+	}
+	if len(respBytes) > maxAPIResponseBytes {
+		fmt.Fprintf(stderr, "http error: API response exceeds %d byte limit\n", maxAPIResponseBytes)
+		return 2
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = stderr.Write(respBytes)
+		if len(respBytes) > 0 && respBytes[len(respBytes)-1] != '\n' {
+			_, _ = stderr.Write([]byte("\n"))
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
+			return 3
+		}
+		return 1
+	}
 	_, _ = stdout.Write(respBytes)
 	if len(respBytes) > 0 && respBytes[len(respBytes)-1] != '\n' {
 		_, _ = stdout.Write([]byte("\n"))
-	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
-		return 3
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 1
 	}
 	return 0
 }

@@ -753,6 +753,43 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 		return false, 0, 0, 600 * defaultMinPerDay, "CYCLE", "circular logic dependency prevents CPM topological pass"
 	}
 
+	taskMPD := func(id string) int64 {
+		if t, ok := active[id]; ok {
+			if c := calMap[t.ClndrID]; c != nil && c.MinutesPerDay > 0 {
+				return c.MinutesPerDay
+			}
+		}
+		return defaultMinPerDay
+	}
+
+	const cptDayScale int64 = 144000
+	scaleDivRound := func(v, mul, div int64) int64 {
+		if v == 0 || div <= 0 {
+			return 0
+		}
+		neg := v < 0
+		av := v
+		if neg {
+			av = -av
+		}
+		var out int64
+		if av > (math.MaxInt64-div/2)/mul {
+			out = (av/div)*mul + ((av%div)*mul+div/2)/div
+		} else {
+			out = (av*mul + div/2) / div
+		}
+		if neg {
+			return -out
+		}
+		return out
+	}
+	minToTicks := func(mins, mpd int64) int64 {
+		return scaleDivRound(mins, cptDayScale, mpd)
+	}
+	ticksToMin := func(ticks, mpd int64) int64 {
+		return scaleDivRound(ticks, mpd, cptDayScale)
+	}
+
 	taskDur := func(id string) int64 {
 		t := active[id]
 		dur := t.RemainDrtnMin
@@ -764,46 +801,110 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 		}
 		return dur
 	}
+	taskDurTicks := func(id string) int64 {
+		return minToTicks(taskDur(id), taskMPD(id))
+	}
 
-	forwardPass := func(boostID string, boostMin int64) (makespan int64, es map[string]int64, ef map[string]int64) {
+	pinsStartConstraint := func(t xer.Task) (string, bool) {
+		for _, c := range []string{t.ConstraintType, t.ConstraintType2} {
+			switch c {
+			case "CS_MSO", "CS_MANDSTART":
+				return c, true
+			}
+		}
+		return "", false
+	}
+	pinsFinishConstraint := func(t xer.Task) (string, bool) {
+		for _, c := range []string{t.ConstraintType, t.ConstraintType2} {
+			switch c {
+			case "CS_MFO", "CS_MANDFIN", "CS_MEO":
+				return c, true
+			}
+		}
+		return "", false
+	}
+
+	hasFinishSucc := make(map[string]bool, len(active))
+	for _, pr := range doc.Predecessors {
+		if _, ok1 := active[pr.PredTaskID]; !ok1 {
+			continue
+		}
+		if _, ok2 := active[pr.TaskID]; !ok2 {
+			continue
+		}
+		if pr.PredType == "" || pr.PredType == "PR_FS" || pr.PredType == "PR_FF" {
+			hasFinishSucc[pr.PredTaskID] = true
+		}
+	}
+
+	forwardPass := func(boostID string, boostTicks int64, pinBaseES, pinBaseEF map[string]int64) (makespan int64, es map[string]int64, ef map[string]int64, blockedBy string) {
 		es = make(map[string]int64, len(order))
 		ef = make(map[string]int64, len(order))
 		for _, id := range order {
-			dur := taskDur(id)
+			dur := taskDurTicks(id)
 			if id == boostID {
-				dur += boostMin
+				dur += boostTicks
 			}
 			start := int64(0)
 			for _, pe := range preds[id] {
 				pID := pe.succID
 				pES := es[pID]
 				pEF := ef[pID]
+				lagTicks := minToTicks(pe.lagMin, taskMPD(pID))
 				var reqStart int64
 				switch pe.predType {
 				case "PR_SS":
-					reqStart = pES + pe.lagMin
+					reqStart = pES + lagTicks
 				case "PR_FF":
-					reqStart = pEF + pe.lagMin - dur
+					reqStart = pEF + lagTicks - dur
 				case "PR_SF":
-					reqStart = pES + pe.lagMin - dur
+					reqStart = pES + lagTicks - dur
 				default: // PR_FS
-					reqStart = pEF + pe.lagMin
+					reqStart = pEF + lagTicks
 				}
 				if reqStart > start {
 					start = reqStart
 				}
 			}
+			if pinBaseES != nil {
+				if c, ok := pinsStartConstraint(active[id]); ok && start > pinBaseES[id] {
+					start = pinBaseES[id]
+					if blockedBy == "" {
+						code := active[id].TaskCode
+						if code == "" {
+							code = id
+						}
+						blockedBy = fmt.Sprintf("activity %s has early-pinning constraint %s blocking CPM slip", code, c)
+					}
+				}
+			}
+			finish := start + dur
+			if pinBaseEF != nil {
+				if c, ok := pinsFinishConstraint(active[id]); ok && finish > pinBaseEF[id] {
+					finish = pinBaseEF[id]
+					start = finish - dur
+					if blockedBy == "" {
+						code := active[id].TaskCode
+						if code == "" {
+							code = id
+						}
+						blockedBy = fmt.Sprintf("activity %s has early-pinning constraint %s blocking CPM slip", code, c)
+					}
+				}
+			}
 			es[id] = start
-			ef[id] = start + dur
-			if ef[id] > makespan {
-				makespan = ef[id]
+			ef[id] = finish
+			if pinBaseEF == nil || !hasFinishSucc[id] {
+				if finish > makespan {
+					makespan = finish
+				}
 			}
 		}
-		return makespan, es, ef
+		return makespan, es, ef, blockedBy
 	}
 
-	baseMakespan, baseES, baseEF := forwardPass("", 0)
-	if baseMakespan == 0 {
+	baseMakespanTicks, baseES, baseEF, _ := forwardPass("", 0, nil, nil)
+	if baseMakespanTicks == 0 {
 		return true, 0, 0, 600 * defaultMinPerDay, "milestone-only", "zero remaining CPM duration"
 	}
 
@@ -821,13 +922,14 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 		}
 		for _, pe := range preds[v] {
 			u := pe.succID
+			lagTicks := minToTicks(pe.lagMin, taskMPD(u))
 			switch pe.predType {
 			case "PR_SS":
-				if baseES[u]+pe.lagMin == baseES[v] {
+				if baseES[u]+lagTicks == baseES[v] {
 					return true
 				}
 			case "PR_FS", "":
-				if baseEF[u]+pe.lagMin == baseES[v] {
+				if baseEF[u]+lagTicks == baseES[v] {
 					return true
 				}
 			}
@@ -838,7 +940,7 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 	var terminalAtMakespan []string
 	var drivingTerminalAtMakespan []string
 	for _, id := range order {
-		if baseEF[id] == baseMakespan {
+		if baseEF[id] == baseMakespanTicks {
 			terminalAtMakespan = append(terminalAtMakespan, id)
 			if active[id].DrivingPathFlag {
 				drivingTerminalAtMakespan = append(drivingTerminalAtMakespan, id)
@@ -877,20 +979,21 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 		if cur.atFinish {
 			for _, pe := range preds[v] {
 				u := pe.succID
+				lagTicks := minToTicks(pe.lagMin, taskMPD(u))
 				switch pe.predType {
 				case "PR_FF":
-					if baseEF[u]+pe.lagMin == baseEF[v] {
+					if baseEF[u]+lagTicks == baseEF[v] {
 						enqueueEvent(u, true)
 					}
 				case "PR_SF":
-					if baseES[u]+pe.lagMin == baseEF[v] {
+					if baseES[u]+lagTicks == baseEF[v] {
 						enqueueEvent(u, false)
 					}
 				}
 			}
 			if startPinned(v) {
 				visitedStartPinned[v] = true
-				if taskDur(v) > 0 {
+				if taskDurTicks(v) > 0 {
 					critDurCandidates[v] = true
 				}
 				enqueueEvent(v, false)
@@ -898,13 +1001,14 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 		} else {
 			for _, pe := range preds[v] {
 				u := pe.succID
+				lagTicks := minToTicks(pe.lagMin, taskMPD(u))
 				switch pe.predType {
 				case "PR_FS", "":
-					if baseEF[u]+pe.lagMin == baseES[v] {
+					if baseEF[u]+lagTicks == baseES[v] {
 						enqueueEvent(u, true)
 					}
 				case "PR_SS":
-					if baseES[u]+pe.lagMin == baseES[v] {
+					if baseES[u]+lagTicks == baseES[v] {
 						enqueueEvent(u, false)
 					}
 				}
@@ -941,55 +1045,26 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 		bestID = seeds[0]
 	}
 
-	minPerDay := defaultMinPerDay
-	if c := calMap[active[bestID].ClndrID]; c != nil && c.MinutesPerDay > 0 {
-		minPerDay = c.MinutesPerDay
-	}
+	minPerDay := taskMPD(bestID)
 	delayMin = 600 * minPerDay
+	delayTicks := 600 * cptDayScale
+	baseMakespanMin = ticksToMin(baseMakespanTicks, defaultMinPerDay)
 
 	critCode = active[bestID].TaskCode
 	if critCode == "" {
 		critCode = bestID
 	}
 
-	// Check both the selected critical activity and any downstream reachable activities
-	// for hard constraints blocking an unconstrained forward CPM slip.
-	firstHardConstraint := func(t xer.Task) (string, bool) {
-		for _, c := range []string{t.ConstraintType, t.ConstraintType2} {
-			if isHardConstraint(c) {
-				return c, true
-			}
-		}
-		return "", false
-	}
-	if cType, ok := firstHardConstraint(active[bestID]); ok {
-		return false, baseMakespan, 0, delayMin, critCode, fmt.Sprintf("critical activity %s has hard constraint %s blocking CPM slip", critCode, cType)
-	}
-	reachQueue := []string{bestID}
-	reachSeen := map[string]bool{bestID: true}
-	for len(reachQueue) > 0 {
-		cur := reachQueue[0]
-		reachQueue = reachQueue[1:]
-		for _, e := range adj[cur] {
-			if !reachSeen[e.succID] {
-				reachSeen[e.succID] = true
-				if cType, ok := firstHardConstraint(active[e.succID]); ok {
-					sCode := active[e.succID].TaskCode
-					if sCode == "" {
-						sCode = e.succID
-					}
-					return false, baseMakespan, 0, delayMin, critCode, fmt.Sprintf("downstream critical activity %s has hard constraint %s blocking CPM slip", sCode, cType)
-				}
-				reachQueue = append(reachQueue, e.succID)
-			}
-		}
-	}
+	newMakespanTicks, _, _, blockedBy := forwardPass(bestID, delayTicks, baseES, baseEF)
+	slipTicks := newMakespanTicks - baseMakespanTicks
+	slipMin = ticksToMin(slipTicks, minPerDay)
 
-	newMakespan, _, _ := forwardPass(bestID, delayMin)
-	slipMin = newMakespan - baseMakespan
-
-	if slipMin < delayMin {
-		return false, baseMakespan, slipMin, delayMin, critCode, fmt.Sprintf("slipped %d min vs expected %d min (+600d)", slipMin, delayMin)
+	if slipTicks < delayTicks {
+		reason := fmt.Sprintf("slipped %d min vs expected %d min (+600d)", slipMin, delayMin)
+		if blockedBy != "" {
+			reason = blockedBy
+		}
+		return false, baseMakespanMin, slipMin, delayMin, critCode, reason
 	}
-	return true, baseMakespan, slipMin, delayMin, critCode, fmt.Sprintf("+%d min (+600d) project finish slip verified", slipMin)
+	return true, baseMakespanMin, slipMin, delayMin, critCode, fmt.Sprintf("+%d min (+600d) project finish slip verified", slipMin)
 }

@@ -141,3 +141,62 @@ func TestRedactMultilineRowsAcrossTables(t *testing.T) {
 		t.Fatalf("column alignment broken after RSRC multiline redaction: %+v", doc.Resources)
 	}
 }
+
+func TestRedactCostRatesWBSBudgetsWBSMemoUsersAnd9ColHeader(t *testing.T) {
+	raw := "ERMHDR\t22.12\t2026-11-01\tProject\tjdoe\tJane Secret\tACME_PROD\tProject Management\tUSD\n" +
+		"%T\tPROJECT\n%F\tproj_id\tproj_short_name\tlast_recalc_date\n%R\t1\tTOWER\t2026-11-01 08:00\n" +
+		"%T\tCALENDAR\n%F\tclndr_id\tdefault_flag\tclndr_name\tday_hr_cnt\tclndr_data\n%R\t1\tY\t5d\t8.0\t\n" +
+		"%T\tPROJWBS\n%F\twbs_id\tproj_id\twbs_short_name\twbs_name\torig_cost\tindep_remain_total_cost\tproj_node_flag\n" +
+		"%R\t10\t1\tSUB\tSecret Scope\t885000.00\t442500.00\tY\n" +
+		"%T\tWBSMEMO\n%F\twbs_memo_id\twbs_id\tproj_id\tmemo_type_id\twbs_memo\n" +
+		"%R\t1\t10\t1\t5\tDelay claim by john@acme.invalid\nMultiline claim secret\n" +
+		"%T\tUSERS\n%F\tuser_id\tuser_name\tactual_name\temail_addr\tphone_no\n" +
+		"%R\t1\tjsmith\tJohn Smith\tjsmith@secret.invalid\t412-555-0144\n" +
+		"%T\tTASK\n%F\ttask_id\tproj_id\twbs_id\tclndr_id\ttask_code\ttask_name\ttask_type\tstatus_code\ttarget_drtn_hr_cnt\tremain_drtn_hr_cnt\ttotal_float_hr_cnt\tearly_start_date\tearly_end_date\tdriving_path_flag\n" +
+		"%R\t1\t1\t10\t1\tA10\tConcrete Pour\tTT_Task\tTK_NotStart\t80\t80\t0\t2026-11-02 08:00\t2026-11-13 17:00\tY\n" +
+		"%T\tRSRC\n%F\trsrc_id\trsrc_name\n%R\t7\tCrane Op\n" +
+		"%T\tRSRCRATE\n%F\trsrc_rate_id\trsrc_id\tcost_per_qty\tcost_per_qty2\tcost_per_qty3\tcost_per_qty4\tcost_per_qty5\n" +
+		"%R\t1\t7\t120.00\t185.50\t210.00\t240.00\t295.75\n" +
+		"%T\tTASKRSRC\n%F\ttaskrsrc_id\ttask_id\tproj_id\trsrc_id\ttarget_cost\tremain_cost\tact_this_per_cost\n" +
+		"%R\t1\t1\t1\t7\t1000.00\t500.00\t250.25\n" +
+		"%T\tTRSRCFIN\n%F\tfin_dates_id\ttaskrsrc_id\tact_cost\tbcwp\tperfm_cost\tsched_cost\n" +
+		"%R\t1\t1\t199.99\t300.00\t400.00\t500.00\n" +
+		"%T\tPROJFUND\n%F\tproj_fund_id\tproj_id\tfund_cost\n%R\t1\t1\t9900000.00\n" +
+		"%T\tPROJCOST\n%F\tcost_id\tcost_name\ttarget_cost\tact_this_per_cost\tcost_per_qty\n" +
+		"%R\t1\tCrane\t50000.00\t1234.56\t77.88\n%E\n"
+
+	redBytes, _, err := RedactXER([]byte(raw), Options{Salt: "fixed-salt", ScrubCosts: true, StripPOBS: true})
+	if err != nil {
+		t.Fatalf("RedactXER error: %v", err)
+	}
+	red := string(redBytes)
+	leaks := []string{
+		"Jane Secret", "ACME_PROD", "Project Management", "Secret Scope",
+		"885000.00", "442500.00", "john@acme.invalid", "Multiline claim secret",
+		"jsmith", "John Smith", "jsmith@secret.invalid", "412-555-0144",
+		"120.00", "185.50", "210.00", "240.00", "295.75",
+		"250.25", "199.99", "300.00", "400.00", "500.00", "9900000.00", "1234.56", "77.88",
+	}
+	for _, s := range leaks {
+		if strings.Contains(red, s) {
+			t.Fatalf("leaked %q in redacted XER:\n%s", s, red)
+		}
+	}
+	if !strings.HasSuffix(strings.Split(red, "\n")[0], "\tUSD") {
+		t.Fatalf("expected 9-column ERMHDR to preserve USD currency: %q", strings.Split(red, "\n")[0])
+	}
+
+	dOrig, err := xer.Parse([]byte(raw), xer.ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dRed, err := xer.Parse(redBytes, xer.ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rOrig := dcma.Assess(dOrig, dcma.DefaultOptions())
+	rRed := dcma.Assess(dRed, dcma.DefaultOptions())
+	if rOrig.ScoreBps != rRed.ScoreBps || rOrig.Grade != rRed.Grade || rOrig.CriticalPathMinutes != rRed.CriticalPathMinutes {
+		t.Fatalf("DCMA invariance broken: orig=(%s %d %d) red=(%s %d %d)", rOrig.Grade, rOrig.ScoreBps, rOrig.CriticalPathMinutes, rRed.Grade, rRed.ScoreBps, rRed.CriticalPathMinutes)
+	}
+}
