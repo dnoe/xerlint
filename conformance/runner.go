@@ -333,7 +333,7 @@ func Run(ctx context.Context, cfg Config) (*SuiteReport, error) {
 			if strings.TrimSpace(cfg.APIKey) == "" {
 				record("api_diff_schedule", ProfileDiff, "skip", "XERHOOK_API_KEY not set", time.Since(st), 0)
 			} else {
-				reqBody, _ := json.Marshal(map[string]string{"baseline_text": string(raw), "update_text": string(upd)})
+				reqBody, _ := json.Marshal(map[string]string{"baseline": string(raw), "update": string(upd)})
 				code, body, reqErr := doReq(http.MethodPost, baseURL+"/v1/diff", "application/json", reqBody, cfg.APIKey)
 				var out struct {
 					Schema string `json:"schema"`
