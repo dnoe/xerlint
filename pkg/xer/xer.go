@@ -98,19 +98,46 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 		colIdx          = map[string]int{}
 		totalRows       int
 		sawEOF          bool
-		pendingRow      [][]byte
-		pendingColCount int
-		pendingActive   bool
-		pendingLine     int
-		rowStrings      []string
+		pendingRow        [][]byte
+		pendingTail       []byte
+		pendingTailActive bool
+		pendingColCount   int
+		pendingActive     bool
+		pendingLine       int
+		rowStrings        []string
 	)
+
+	appendLastCell := func(extra []byte, withNewline bool) {
+		if len(pendingRow) == 0 {
+			return
+		}
+		if !pendingTailActive {
+			pendingTail = append(pendingTail[:0], pendingRow[len(pendingRow)-1]...)
+			pendingTailActive = true
+		}
+		if withNewline {
+			pendingTail = append(pendingTail, '\n')
+		}
+		if len(extra) > 0 {
+			pendingTail = append(pendingTail, extra...)
+		}
+	}
+
+	commitTail := func() {
+		if pendingTailActive && len(pendingRow) > 0 {
+			pendingRow[len(pendingRow)-1] = pendingTail
+		}
+		pendingTailActive = false
+	}
 
 	flushPendingRow := func() {
 		if !pendingActive || curTableName == "" {
 			pendingActive = false
+			pendingTailActive = false
 			pendingColCount = 0
 			return
 		}
+		commitTail()
 		lineNo := pendingLine
 		colCount := pendingColCount
 		pendingActive = false
@@ -213,11 +240,7 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 		if len(rawLine) == 0 {
 			if pendingActive && curTableName != "" && pendingColCount > 0 && pendingColCount <= len(curFields) {
 				if curIngest && len(pendingRow) > 0 {
-					last := pendingRow[len(pendingRow)-1]
-					joined := make([]byte, len(last)+1)
-					copy(joined, last)
-					joined[len(last)] = '\n'
-					pendingRow[len(pendingRow)-1] = joined
+					appendLastCell(nil, true)
 				}
 				if curTableName == "POBS" {
 					doc.POBS.ByteSize++
@@ -363,13 +386,9 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 						} else {
 							first = rawLine
 						}
-						last := pendingRow[len(pendingRow)-1]
-						joined := make([]byte, len(last)+1+len(first))
-						copy(joined, last)
-						joined[len(last)] = '\n'
-						copy(joined[len(last)+1:], first)
-						pendingRow[len(pendingRow)-1] = joined
+						appendLastCell(first, true)
 						if hasTab {
+							commitTail()
 							pendingRow = appendTabSplit(pendingRow, rest)
 						}
 						pendingColCount = len(pendingRow)
@@ -385,12 +404,7 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 					continue
 				} else if bytes.IndexByte(rawLine, '\t') < 0 {
 					if curIngest && len(pendingRow) > 0 {
-						last := pendingRow[len(pendingRow)-1]
-						joined := make([]byte, len(last)+1+len(rawLine))
-						copy(joined, last)
-						joined[len(last)] = '\n'
-						copy(joined[len(last)+1:], rawLine)
-						pendingRow[len(pendingRow)-1] = joined
+						appendLastCell(rawLine, true)
 					}
 					if curTableName == "POBS" {
 						doc.POBS.ByteSize += len(rawLine) + 1

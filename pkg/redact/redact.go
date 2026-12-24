@@ -89,12 +89,40 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 	skipPOBS := false
 	sawHeader := false
 	var pendingVals []string
+	var pendingTail strings.Builder
+	pendingTailActive := false
 	pendingActive := false
+
+	appendTail := func(extra string, withNewline bool) {
+		if len(pendingVals) == 0 {
+			return
+		}
+		if !pendingTailActive {
+			pendingTail.Reset()
+			pendingTail.WriteString(pendingVals[len(pendingVals)-1])
+			pendingTailActive = true
+		}
+		if withNewline {
+			pendingTail.WriteByte('\n')
+		}
+		if extra != "" {
+			pendingTail.WriteString(extra)
+		}
+	}
+
+	commitTail := func() {
+		if pendingTailActive && len(pendingVals) > 0 {
+			pendingVals[len(pendingVals)-1] = pendingTail.String()
+			pendingTail.Reset()
+		}
+		pendingTailActive = false
+	}
 
 	flushPendingRow := func() {
 		if !pendingActive {
 			return
 		}
+		commitTail()
 		vals := pendingVals
 		pendingVals = nil
 		pendingActive = false
@@ -136,7 +164,10 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			redactCol("phone_num", "PHN")
 			redactCol("rsrc_title_name", "TITLE")
 			redactCol("rsrc_notes", "NOTE")
-			redactCol("user_id", "UID")
+			if i, ok := colIdx["user_id"]; ok && i < len(vals) && strings.TrimSpace(vals[i]) != "" {
+				vals[i] = ""
+				sum.StringsRedacted++
+			}
 		case "ROLES":
 			redactCol("role_short_name", "RL")
 			redactCol("role_name", "ROLE")
@@ -232,9 +263,13 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			continue
 		}
 
-		if !sawHeader && strings.HasPrefix(line, "ERMHDR\t") {
+		if !sawHeader {
+			hdrTrimmed := strings.TrimLeft(line, " \t")
+			if !strings.HasPrefix(hdrTrimmed, "ERMHDR\t") {
+				return nil, Summary{}, xer.ErrUnknownDialect
+			}
 			sawHeader = true
-			parts := strings.Split(line, "\t")
+			parts := strings.Split(hdrTrimmed, "\t")
 			if len(parts) >= 9 {
 				if parts[4] != "" {
 					parts[4] = "anon-user"
@@ -270,7 +305,6 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			out.WriteByte('\n')
 			continue
 		}
-		sawHeader = true
 
 		if strings.HasPrefix(line, "%T\t") {
 			flushPendingRow()
@@ -324,19 +358,20 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 		if pendingActive && len(pendingVals) > 0 && !isUnknownDirective(line) {
 			if line == "" {
 				if len(pendingVals) <= len(fields) {
-					pendingVals[len(pendingVals)-1] += "\n"
+					appendTail("", true)
 					continue
 				}
 			} else if len(pendingVals) < len(fields) {
 				if tabIdx := strings.IndexByte(line, '\t'); tabIdx >= 0 {
-					pendingVals[len(pendingVals)-1] += "\n" + line[:tabIdx]
+					appendTail(line[:tabIdx], true)
+					commitTail()
 					pendingVals = append(pendingVals, strings.Split(line[tabIdx+1:], "\t")...)
 				} else {
-					pendingVals[len(pendingVals)-1] += "\n" + line
+					appendTail(line, true)
 				}
 				continue
 			} else if strings.IndexByte(line, '\t') < 0 {
-				pendingVals[len(pendingVals)-1] += "\n" + line
+				appendTail(line, true)
 				continue
 			}
 		}

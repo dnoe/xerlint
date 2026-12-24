@@ -421,11 +421,17 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 			case curCal != nil && inException:
 				switch name {
 				case "FromDate":
-					curExcFrom = val
+					if parent == "TimePeriod" || parent == "Exception" {
+						curExcFrom = val
+					}
 				case "ToDate":
-					curExcTo = val
+					if parent == "TimePeriod" || parent == "Exception" {
+						curExcTo = val
+					}
 				case "DayWorking":
-					curExcWorking = val
+					if parent == "Exception" {
+						curExcWorking = val
+					}
 				case "Exception":
 					inException = false
 					if fromT, okF := ParseXERDate(curExcFrom); okF {
@@ -486,29 +492,24 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 				}
 
 			case curPred != nil:
-				switch name {
-				case "PredecessorUID":
-					curPred.predUID = val
-				case "Type":
-					curPred.linkType = val
-				case "LinkLag":
-					curPred.lagRaw = val
-				case "LagFormat":
-					curPred.lagFmt = val
-				case "PredecessorLink":
+				if name == "PredecessorLink" {
 					curTask.preds = append(curTask.preds, *curPred)
 					curPred = nil
+				} else if parent == "PredecessorLink" {
+					switch name {
+					case "PredecessorUID":
+						curPred.predUID = val
+					case "Type":
+						curPred.linkType = val
+					case "LinkLag":
+						curPred.lagRaw = val
+					case "LagFormat":
+						curPred.lagFmt = val
+					}
 				}
 
 			case curTask != nil && inBaseline:
-				switch name {
-				case "Number":
-					curBaseNum = val
-				case "Start":
-					curBaseStart = val
-				case "Finish":
-					curBaseFinish = val
-				case "Baseline":
+				if name == "Baseline" {
 					inBaseline = false
 					if curBaseNum == "0" || (curBaseNum == "" && !curTask.hasBase0 && curTask.baseStart == "" && curTask.baseFinish == "") {
 						curTask.baseStart = curBaseStart
@@ -517,105 +518,120 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 							curTask.hasBase0 = true
 						}
 					}
+				} else if parent == "Baseline" {
+					switch name {
+					case "Number":
+						curBaseNum = val
+					case "Start":
+						curBaseStart = val
+					case "Finish":
+						curBaseFinish = val
+					}
 				}
 
 			case curTask != nil:
-				switch name {
-				case "UID":
-					curTask.uid = val
-				case "ID":
-					curTask.id = val
-				case "Name":
-					curTask.name = val
-				case "WBS":
-					curTask.wbs = val
-				case "Summary":
-					curTask.summary = val == "1" || strings.EqualFold(val, "true")
-				case "Milestone":
-					curTask.milestone = val == "1" || strings.EqualFold(val, "true")
-				case "IsNull":
-					curTask.isNull = val == "1" || strings.EqualFold(val, "true")
-				case "Active":
-					curTask.inactive = val == "0" || strings.EqualFold(val, "false")
-				case "Duration":
-					curTask.duration = val
-				case "RemainingDuration":
-					curTask.remDuration = val
-				case "Start":
-					curTask.start = val
-				case "Finish":
-					curTask.finish = val
-				case "ActualStart":
-					curTask.actStart = val
-				case "ActualFinish":
-					curTask.actFinish = val
-				case "Resume":
-					curTask.resume = val
-				case "EarlyStart":
-					curTask.earlyStart = val
-				case "EarlyFinish":
-					curTask.earlyFinish = val
-				case "LateStart":
-					curTask.lateStart = val
-				case "LateFinish":
-					curTask.lateFinish = val
-				case "TotalSlack":
-					curTask.totalSlack = val
-				case "FreeSlack":
-					curTask.freeSlack = val
-				case "PercentComplete":
-					curTask.pctComp = val
-				case "ConstraintType":
-					curTask.cstrType = val
-				case "ConstraintDate":
-					curTask.cstrDate = val
-				case "CalendarUID":
-					if val != "" {
-						curTask.calUID = val
-					}
-				case "Task":
+				if name == "Task" {
 					rawTasks = append(rawTasks, *curTask)
 					curTask = nil
+				} else if parent == "Task" {
+					switch name {
+					case "UID":
+						curTask.uid = val
+					case "ID":
+						curTask.id = val
+					case "Name":
+						curTask.name = val
+					case "WBS":
+						curTask.wbs = val
+					case "Summary":
+						curTask.summary = val == "1" || strings.EqualFold(val, "true")
+					case "Milestone":
+						curTask.milestone = val == "1" || strings.EqualFold(val, "true")
+					case "IsNull":
+						curTask.isNull = val == "1" || strings.EqualFold(val, "true")
+					case "Active":
+						curTask.inactive = val == "0" || strings.EqualFold(val, "false")
+					case "Duration":
+						curTask.duration = val
+					case "RemainingDuration":
+						curTask.remDuration = val
+					case "Start":
+						curTask.start = val
+					case "Finish":
+						curTask.finish = val
+					case "ActualStart":
+						curTask.actStart = val
+					case "ActualFinish":
+						curTask.actFinish = val
+					case "Resume":
+						curTask.resume = val
+					case "EarlyStart":
+						curTask.earlyStart = val
+					case "EarlyFinish":
+						curTask.earlyFinish = val
+					case "LateStart":
+						curTask.lateStart = val
+					case "LateFinish":
+						curTask.lateFinish = val
+					case "TotalSlack":
+						curTask.totalSlack = val
+					case "FreeSlack":
+						curTask.freeSlack = val
+					case "PercentComplete":
+						curTask.pctComp = val
+					case "ConstraintType":
+						curTask.cstrType = val
+					case "ConstraintDate":
+						curTask.cstrDate = val
+					case "CalendarUID":
+						if val != "" {
+							curTask.calUID = val
+						}
+					}
 				}
 
 			case curRes != nil:
-				switch name {
-				case "UID":
-					curRes.uid = val
-				case "Name":
-					curRes.name = val
-				case "Initials":
-					curRes.short = val
-				case "Type":
-					curRes.rtype = val
-				case "EmailAddress":
-					curRes.email = val
-				case "CalendarUID":
-					curRes.cal = val
-				case "Resource":
+				if name == "Resource" {
 					rawRes = append(rawRes, *curRes)
 					curRes = nil
+				} else if parent == "Resource" {
+					switch name {
+					case "UID":
+						curRes.uid = val
+					case "Name":
+						curRes.name = val
+					case "Initials":
+						curRes.short = val
+					case "Type":
+						curRes.rtype = val
+					case "EmailAddress":
+						curRes.email = val
+					case "CalendarUID":
+						curRes.cal = val
+					}
 				}
 
 			case curAsgn != nil:
-				switch name {
-				case "UID":
-					curAsgn.uid = val
-				case "TaskUID":
-					curAsgn.taskUID = val
-				case "ResourceUID":
-					curAsgn.rsrcUID = val
-				case "Work":
-					curAsgn.work = val
-				case "RemainingWork":
-					curAsgn.remWork = val
-				case "ActualWork":
-					curAsgn.actWork = val
-				case "Cost":
-					curAsgn.cost = val
-				case "Assignment":
+				if name == "Assignment" {
 					rawAsgn = append(rawAsgn, *curAsgn)
 					curAsgn = nil
+				} else if parent == "Assignment" {
+					switch name {
+					case "UID":
+						curAsgn.uid = val
+					case "TaskUID":
+						curAsgn.taskUID = val
+					case "ResourceUID":
+						curAsgn.rsrcUID = val
+					case "Work":
+						curAsgn.work = val
+					case "RemainingWork":
+						curAsgn.remWork = val
+					case "ActualWork":
+						curAsgn.actWork = val
+					case "Cost":
+						curAsgn.cost = val
+					}
 				}
 			}
 			curText.Reset()
