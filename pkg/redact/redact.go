@@ -146,28 +146,84 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 		switch curTable {
 		case "PROJECT":
 			redactCol("proj_short_name", "PRJ")
+			redactCol("proj_name", "PRJNAME")
 			redactCol("proj_url", "URL")
+			redactCol("add_by_name", "NAME")
+			redactCol("web_local_root_path", "PATH")
 		case "PROJWBS":
 			redactCol("wbs_name", "WBS")
 			redactCol("wbs_short_name", "W")
 			zeroCostCol("orig_cost")
 			zeroCostCol("indep_remain_total_cost")
+		case "WBSBUDG":
+			zeroCostCol("orig_cost")
+		case "BUDGCHNG":
+			redactCol("chng_descr", "NOTE")
+			redactCol("chng_by_name", "NAME")
+			zeroCostCol("chng_cost")
 		case "CALENDAR":
 			redactCol("clndr_name", "CAL")
 		case "TASK":
 			redactCol("task_name", "ACT")
+		case "TASKFIN":
+			zeroCostCol("act_work_cost")
+			zeroCostCol("act_equip_cost")
+			zeroCostCol("act_mat_cost")
+			zeroCostCol("act_expense_cost")
+			zeroCostCol("bcwp")
+			zeroCostCol("bcws")
 		case "RSRC":
 			redactCol("rsrc_name", "RSRC")
 			redactCol("rsrc_short_name", "RS")
 			redactCol("email_addr", "EMAIL")
 			redactCol("employee_code", "EMP")
 			redactCol("phone_num", "PHN")
+			redactCol("office_phone", "PHN")
+			redactCol("other_phone", "PHN")
 			redactCol("rsrc_title_name", "TITLE")
 			redactCol("rsrc_notes", "NOTE")
+			zeroCostCol("cost_per_qty")
 			if i, ok := colIdx["user_id"]; ok && i < len(vals) && strings.TrimSpace(vals[i]) != "" {
 				vals[i] = ""
 				sum.StringsRedacted++
 			}
+		case "LOCATION":
+			redactCol("location_name", "LOC")
+			redactCol("address_line1", "ADDR")
+			redactCol("address_line2", "ADDR")
+			redactCol("city_name", "CITY")
+			redactCol("state_name", "STATE")
+			redactCol("state_code", "ST")
+			redactCol("postal_code", "ZIP")
+			redactCol("country_name", "CNTRY")
+			redactCol("latitude", "LAT")
+			redactCol("longitude", "LON")
+		case "PROJISSU":
+			redactCol("issue_name", "ISSU")
+			redactCol("issue_notes", "NOTE")
+			redactCol("add_by_name", "NAME")
+			redactCol("resolution_descr", "NOTE")
+		case "PROJRISK":
+			redactCol("risk_name", "RISK")
+			redactCol("risk_descr", "NOTE")
+			redactCol("risk_cause", "NOTE")
+			redactCol("risk_effect", "NOTE")
+			redactCol("response_text", "NOTE")
+			redactCol("add_by_name", "NAME")
+			zeroCostCol("pre_rsp_cost")
+			zeroCostCol("post_rsp_cost")
+		case "DISCUSS":
+			redactCol("discussion_value", "NOTE")
+			redactCol("user_name", "USR")
+		case "FUNDSRC":
+			redactCol("fund_name", "FUND")
+			redactCol("fund_descr", "NOTE")
+		case "MEMOTYPE":
+			redactCol("memo_type", "MTYPE")
+		case "FINDATES":
+			redactCol("fin_dates_name", "FDATE")
+		case "COSTTYPE":
+			redactCol("cost_type", "CTYPE")
 		case "ROLES":
 			redactCol("role_short_name", "RL")
 			redactCol("role_name", "ROLE")
@@ -216,7 +272,13 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			zeroCostCol("act_reg_cost")
 			zeroCostCol("act_ot_cost")
 			zeroCostCol("act_this_per_cost")
+			zeroCostCol("act_equip_cost")
+			zeroCostCol("remain_equip_cost")
 			zeroCostCol("cost_per_qty")
+			zeroCostCol("cost_per_qty2")
+			zeroCostCol("cost_per_qty3")
+			zeroCostCol("cost_per_qty4")
+			zeroCostCol("cost_per_qty5")
 		case "RSRCRATE":
 			zeroCostCol("cost_per_qty")
 			zeroCostCol("cost_per_qty2")

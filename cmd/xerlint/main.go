@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,7 +25,7 @@ import (
 )
 
 var (
-	version = "0.1.5"
+	version = "0.1.7"
 	commit  = "dev"
 )
 
@@ -104,6 +105,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClient *h
 	case "convert":
 		return cmdConvert(args[1:], stdin, stdout, stderr, httpClient)
 	case "mcp":
+		for _, a := range args[1:] {
+			if a == "-h" || a == "--help" || a == "help" {
+				fmt.Fprintln(stdout, "usage: xerlint mcp (runs JSON-RPC 2.0 MCP server over stdio)")
+				return 0
+			}
+		}
 		return cmdMCP(stdin, stdout, stderr, httpClient)
 	default:
 		fmt.Fprintf(stderr, "xerlint: unknown command %q\n", args[0])
@@ -535,11 +542,31 @@ func cmdDiff(args []string, stdout, stderr io.Writer, httpClient *http.Client) i
 		fmt.Fprintf(stderr, "read update error: %v\n", err)
 		return 2
 	}
-	body, _ := json.Marshal(map[string]string{
-		"baseline_b64": base64.StdEncoding.EncodeToString(b1),
-		"update_b64":   base64.StdEncoding.EncodeToString(b2),
-	})
-	return callHostedAPI(apiEndpoint(*endpoint)+"/v1/diff", "application/json", body, *spendCap, stdout, stderr, httpClient)
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	p1, err := mw.CreateFormFile("baseline", filepath.Base(fs.Args()[0]))
+	if err != nil {
+		fmt.Fprintf(stderr, "multipart error: %v\n", err)
+		return 2
+	}
+	if _, err := p1.Write(b1); err != nil {
+		fmt.Fprintf(stderr, "multipart error: %v\n", err)
+		return 2
+	}
+	p2, err := mw.CreateFormFile("update", filepath.Base(fs.Args()[1]))
+	if err != nil {
+		fmt.Fprintf(stderr, "multipart error: %v\n", err)
+		return 2
+	}
+	if _, err := p2.Write(b2); err != nil {
+		fmt.Fprintf(stderr, "multipart error: %v\n", err)
+		return 2
+	}
+	if err := mw.Close(); err != nil {
+		fmt.Fprintf(stderr, "multipart close error: %v\n", err)
+		return 2
+	}
+	return callHostedAPI(apiEndpoint(*endpoint)+"/v1/diff", mw.FormDataContentType(), mpBuf.Bytes(), *spendCap, stdout, stderr, httpClient)
 }
 
 func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) int {
@@ -664,16 +691,30 @@ type mcpError struct {
 }
 
 const (
-	maxMCPMessageBytes = 16 << 20
+	maxMCPMessageBytes = 36 << 20
 	maxMCPHeaderBytes  = 64 << 10
 )
+
+var errMCPMessageTooLarge = errors.New("MCP message exceeds size limit")
+
+func drainLine(r *bufio.Reader) {
+	for {
+		_, err := r.ReadSlice('\n')
+		if err == nil || err != bufio.ErrBufferFull {
+			return
+		}
+	}
+}
 
 func readBoundedLine(r *bufio.Reader, maxLen int) (string, error) {
 	var buf []byte
 	for {
 		frag, err := r.ReadSlice('\n')
 		if len(buf)+len(frag) > maxLen {
-			return "", fmt.Errorf("MCP line exceeds %d byte limit", maxLen)
+			if err == bufio.ErrBufferFull {
+				drainLine(r)
+			}
+			return "", fmt.Errorf("%w (%d bytes)", errMCPMessageTooLarge, maxLen)
 		}
 		buf = append(buf, frag...)
 		if err == nil {
@@ -793,6 +834,21 @@ func cmdMCP(stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) 
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return 0
+			}
+			if errors.Is(err, errMCPMessageTooLarge) {
+				resp := mcpResponse{
+					JSONRPC: "2.0",
+					ID:      nil,
+					Error:   &mcpError{Code: -32600, Message: err.Error()},
+				}
+				if framed {
+					if b, mErr := json.Marshal(resp); mErr == nil {
+						_, _ = fmt.Fprintf(stdout, "Content-Length: %d\r\n\r\n%s", len(b), b)
+					}
+				} else {
+					_ = enc.Encode(resp)
+				}
+				continue
 			}
 			fmt.Fprintf(stderr, "mcp read error: %v\n", err)
 			return 1
@@ -1023,7 +1079,14 @@ func executeMCPTool(name string, rawArgs json.RawMessage, httpClient *http.Clien
 		opts := dcma.DefaultOptions()
 		opts.RequireResources = a.RequireResources
 		rep := dcma.Assess(doc, opts)
-		b, _ := json.MarshalIndent(rep, "", "  ")
+		out := struct {
+			dcma.Report
+			Diagnostics []xer.Diagnostic `json:"diagnostics,omitempty"`
+		}{
+			Report:      rep,
+			Diagnostics: doc.Diagnostics,
+		}
+		b, _ := json.MarshalIndent(out, "", "  ")
 		return mcpTextResult(string(b), doc.HasErrors()), nil
 
 	case "xer_clean":
@@ -1142,12 +1205,16 @@ func executeMCPTool(name string, rawArgs json.RawMessage, httpClient *http.Clien
 		var a struct {
 			Payload string `json:"payload"`
 			To      string `json:"to"`
+			Repair  string `json:"repair"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil || a.Payload == "" || a.To == "" {
 			return nil, &mcpError{Code: -32602, Message: "missing payload or to"}
 		}
 		q := url.Values{}
 		q.Set("to", a.To)
+		if a.Repair != "" {
+			q.Set("repair", a.Repair)
+		}
 		var out, errBuf bytes.Buffer
 		code := callHostedAPI(apiEndpoint("")+"/v1/convert?"+q.Encode(), "text/plain; charset=utf-8", []byte(a.Payload), "", &out, &errBuf, httpClient)
 		if code != 0 {

@@ -3,7 +3,7 @@
   "name": "io.github.dnoe/xerlint",
   "title": "XerLint (Primavera P6 .xer)",
   "description": "Primavera P6 .xer linter, POBS cleaner, DCMA 14-point auditor & PII redactor MCP server.",
-  "version": "0.1.5",
+  "version": "0.1.7",
   "websiteUrl": "https://xerhook.dev",
   "repository": {
     "url": "https://github.com/dnoe/xerlint",
@@ -12,11 +12,25 @@
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/dnoe/xerlint:0.1.5",
+      "identifier": "ghcr.io/dnoe/xerlint:0.1.7",
       "runtimeHint": "docker",
       "transport": {
         "type": "stdio"
-      }
+      },
+      "environmentVariables": [
+        {
+          "name": "XERHOOK_API_KEY",
+          "description": "Optional XerHook API key for hosted /v1/parse, /v1/diff, and /v1/convert MCP tools",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "XERHOOK_API_URL",
+          "description": "Optional XerHook API base URL (defaults to https://api.xerhook.dev)",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
     }
   ]
 }

@@ -47,6 +47,9 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           provenance: false
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            COMMIT=${{ github.sha }}
           tags: |
             ghcr.io/dnoe/xerlint:${{ steps.meta.outputs.version }}
             ghcr.io/dnoe/xerlint:latest
@@ -69,7 +72,11 @@ jobs:
       - name: Install mcp-publisher
         run: |
           set -euo pipefail
-          curl -fsSL -o mcp-publisher.tar.gz "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz"
+          MCP_PUB_VERSION="v1.3.0"
+          MCP_PUB_URL="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUB_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          curl -fsSL -o mcp-publisher.tar.gz "${MCP_PUB_URL}"
+          curl -fsSL -o checksums.txt "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUB_VERSION}/checksums.txt"
+          grep "mcp-publisher_linux_amd64.tar.gz" checksums.txt | sha256sum -c -
           tar -xzf mcp-publisher.tar.gz mcp-publisher
           chmod +x mcp-publisher
 

@@ -319,16 +319,39 @@ type Document struct {
 	POBS              POBSStats          `json:"pobs"`
 	Diagnostics       []Diagnostic       `json:"diagnostics"`
 	diagTruncated     bool
+	errorCount        int
 }
 
 func (d *Document) appendDiagnostic(diag Diagnostic) {
+	if diag.Severity == SeverityError {
+		d.errorCount++
+	}
 	if len(d.Diagnostics) >= MaxDiagnostics {
+		if diag.Severity == SeverityError {
+			for i := len(d.Diagnostics) - 1; i >= 0; i-- {
+				if d.Diagnostics[i].Severity != SeverityError && d.Diagnostics[i].Code != "WARN_DIAGNOSTICS_TRUNCATED" {
+					d.Diagnostics[i] = diag
+					return
+				}
+			}
+			for i := len(d.Diagnostics) - 1; i >= 0; i-- {
+				if d.Diagnostics[i].Severity != SeverityError {
+					d.Diagnostics[i] = diag
+					return
+				}
+			}
+		}
 		if !d.diagTruncated {
 			d.diagTruncated = true
-			d.Diagnostics[len(d.Diagnostics)-1] = Diagnostic{
-				Severity: SeverityWarning,
-				Code:     "WARN_DIAGNOSTICS_TRUNCATED",
-				Message:  "diagnostics truncated after reaching maximum 1000 entries",
+			for i := len(d.Diagnostics) - 1; i >= 0; i-- {
+				if d.Diagnostics[i].Severity != SeverityError {
+					d.Diagnostics[i] = Diagnostic{
+						Severity: SeverityWarning,
+						Code:     "WARN_DIAGNOSTICS_TRUNCATED",
+						Message:  "diagnostics truncated after reaching maximum 1000 entries",
+					}
+					break
+				}
 			}
 		}
 		return
@@ -337,6 +360,9 @@ func (d *Document) appendDiagnostic(diag Diagnostic) {
 }
 
 func (d *Document) HasErrors() bool {
+	if d.errorCount > 0 {
+		return true
+	}
 	for _, diag := range d.Diagnostics {
 		if diag.Severity == SeverityError {
 			return true
@@ -351,16 +377,22 @@ func (d *Document) PrimaryProjectIDs() map[string]bool {
 		return nil
 	}
 	baselineIDs := make(map[string]bool, len(d.Projects))
+	exportYIDs := make(map[string]bool, len(d.Projects))
 	hasExportY := false
+	for _, p := range d.Projects {
+		if p.ExportFlag == "Y" || p.ExportFlag == "y" {
+			hasExportY = true
+			if p.ProjID != "" {
+				exportYIDs[p.ProjID] = true
+			}
+		}
+	}
 	for _, p := range d.Projects {
 		if p.SumBaseProjID != "" {
 			baselineIDs[p.SumBaseProjID] = true
 		}
-		if p.OrigProjID != "" {
+		if p.OrigProjID != "" && (!exportYIDs[p.ProjID] || exportYIDs[p.OrigProjID]) {
 			baselineIDs[p.ProjID] = true
-		}
-		if p.ExportFlag == "Y" || p.ExportFlag == "y" {
-			hasExportY = true
 		}
 	}
 	out := make(map[string]bool, len(d.Projects))

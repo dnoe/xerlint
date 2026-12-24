@@ -49,7 +49,7 @@ xerlint mcp
 | Canonical `xerhook.schedule/v1` Domain JSON | — | `POST /v1/parse` |
 | Baseline-vs-Update Schedule Diff (`xerhook.diff/v1`) | — | `POST /v1/diff` |
 | `.xer` ↔ MSPDI `.xml` ↔ JSON conversion | — | `POST /v1/convert` & `/v1/generate` |
-| Zero-disk `@in.xerhook.dev` email-to-webhook intake | — | Included (`$0` sandbox, `$29/mo` Pro) |
+| Zero-disk `@in.xerhook.dev` email-to-webhook intake | — | Included (`$0` sandbox, `$59/mo` Pro) |
 
 ## License
 

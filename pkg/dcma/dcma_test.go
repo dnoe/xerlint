@@ -102,8 +102,8 @@ func TestZeroToleranceAndStrictDCMA14(t *testing.T) {
 	if byID["DCMA-12"].Denominator != 600*600 {
 		t.Fatalf("expected 10h calendar CPT denominator %d, got %d", 600*600, byID["DCMA-12"].Denominator)
 	}
-	if !byID["DCMA-12"].Pass {
-		t.Fatalf("expected late-only CS_MSOB on critical path not to block forward-pass CPT, got %+v", byID["DCMA-12"])
+	if byID["DCMA-12"].Pass || !strings.Contains(byID["DCMA-12"].Actual, "CS_MFO") {
+		t.Fatalf("expected pinned M2 (CS_MFO) on later path T2->M2 to fail CPT, got %+v", byID["DCMA-12"])
 	}
 
 	// Verify downstream CS_MFO constraint blocks CPT even when selected activity is unconstrained.

@@ -339,18 +339,53 @@ func Assess(doc *xer.Document, opts Options) Report {
 
 	var maxEarlyEnd *time.Time
 	var minCritFloat int64
+	var minCritFloatDaysE4 int64
 	hasCritFloat := false
+
+	projDataDate := func(projID string) *time.Time {
+		if p := projMap[projID]; p != nil && p.LastRecalcTime != nil {
+			return p.LastRecalcTime
+		}
+		return dataDate
+	}
+
+	toDaysE4 := func(mins, mpd int64) int64 {
+		if mpd <= 0 {
+			mpd = 480
+		}
+		if mins == 0 {
+			return 0
+		}
+		neg := mins < 0
+		am := mins
+		if neg {
+			am = -am
+		}
+		var out int64
+		if am > (math.MaxInt64-mpd/2)/10000 {
+			out = (am/mpd)*10000 + ((am%mpd)*10000+mpd/2)/mpd
+		} else {
+			out = (am*10000 + mpd/2) / mpd
+		}
+		if neg {
+			return -out
+		}
+		return out
+	}
 
 	for _, t := range doc.Tasks {
 		if !inScope(t.ProjID) || t.TaskType == "TT_WBS" {
 			continue
 		}
 		rep.TotalActivities++
+		taskDD := projDataDate(t.ProjID)
 		isComplete := t.StatusCode == "TK_Complete"
 		if isComplete {
 			completedCount++
-			if !isSummaryOrLOE(t.TaskType) {
-				beiCompleted++
+			if !isSummaryOrLOE(t.TaskType) && t.TargetEndTime != nil {
+				if taskDD == nil || t.ActualEndTime == nil || !t.ActualEndTime.After(*taskDD) {
+					beiCompleted++
+				}
 			}
 		} else {
 			incompleteCount++
@@ -367,16 +402,24 @@ func Assess(doc *xer.Document, opts Options) Report {
 
 		if !isSummaryOrLOE(t.TaskType) && t.TargetEndTime != nil {
 			baselineTotal++
-			if dataDate != nil && !t.TargetEndTime.After(*dataDate) {
+			if taskDD != nil && !t.TargetEndTime.After(*taskDD) {
 				baselineDue++
-				if (isComplete && t.ActualEndTime != nil && t.ActualEndTime.After(*t.TargetEndTime)) || !isComplete {
+				missed := !isComplete
+				if isComplete {
+					if t.ActualEndTime != nil && t.ActualEndTime.After(*t.TargetEndTime) {
+						missed = true
+					} else if t.ActualEndTime == nil && t.EarlyEndTime != nil && t.EarlyEndTime.After(*t.TargetEndTime) {
+						missed = true
+					}
+				}
+				if missed {
 					missedTasks++
 					missedCodes = appendLimited(missedCodes, t.TaskCode)
 				}
 			}
 		}
 
-		if t.EarlyEndTime != nil && (maxEarlyEnd == nil || t.EarlyEndTime.After(*maxEarlyEnd)) {
+		if !isComplete && t.TaskType != "TT_LOE" && t.EarlyEndTime != nil && (maxEarlyEnd == nil || t.EarlyEndTime.After(*maxEarlyEnd)) {
 			et := *t.EarlyEndTime
 			maxEarlyEnd = &et
 		}
@@ -428,7 +471,9 @@ func Assess(doc *xer.Document, opts Options) Report {
 			}
 
 			if t.HasTotalFloat {
-				if !hasCritFloat || t.TotalFloatMin < minCritFloat {
+				tfDaysE4 := toDaysE4(t.TotalFloatMin, minPerDay)
+				if !hasCritFloat || tfDaysE4 < minCritFloatDaysE4 {
+					minCritFloatDaysE4 = tfDaysE4
 					minCritFloat = t.TotalFloatMin
 					hasCritFloat = true
 				}
@@ -442,7 +487,11 @@ func Assess(doc *xer.Document, opts Options) Report {
 				}
 			}
 
-			if t.TargetDrtnMin > opts.MaxDurationDays*minPerDay && !isMilestoneOrSummaryOrLOE(t.TaskType) {
+			maxDur := t.TargetDrtnMin
+			if t.RemainDrtnMin > maxDur {
+				maxDur = t.RemainDrtnMin
+			}
+			if maxDur > opts.MaxDurationDays*minPerDay && !isMilestoneOrSummaryOrLOE(t.TaskType) {
 				highDur++
 				highDurCodes = appendLimited(highDurCodes, t.TaskCode)
 			}
@@ -655,10 +704,29 @@ func Assess(doc *xer.Document, opts Options) Report {
 	}
 
 	// 12. Critical Path Test (CPM integer forward pass + 600-day slip test)
-	cptPass, cptMakespanMin, cptSlipMin, cptDelayMin, cptCritCode, cptReason := runCriticalPathTest(doc, defaultCal, calMap, primaryProjs)
+	cptPass, cptMakespanMin, cptSlipMin, cptDelayMin, cptCritCode, cptReason := runCriticalPathTest(doc, defaultCal, calMap, primaryProjs, projMap, dataDate)
 	rep.CriticalPathMinutes = cptMakespanMin
+	defaultMPD := int64(480)
+	if defaultCal != nil && defaultCal.MinutesPerDay > 0 {
+		defaultMPD = defaultCal.MinutesPerDay
+	}
+	var projFloatDaysE4 int64
 	if hasCritFloat {
 		rep.ProjectFloatMinutes = minCritFloat
+		projFloatDaysE4 = minCritFloatDaysE4
+	} else if maxEarlyEnd != nil {
+		for _, p := range projMap {
+			targetFin := p.PlanEndTime
+			if targetFin != nil {
+				flMin := defaultCal.WorkingMinutesBetween(*maxEarlyEnd, *targetFin)
+				flDaysE4 := toDaysE4(flMin, defaultMPD)
+				if !hasCritFloat || flDaysE4 < projFloatDaysE4 {
+					projFloatDaysE4 = flDaysE4
+					rep.ProjectFloatMinutes = flMin
+					hasCritFloat = true
+				}
+			}
+		}
 	}
 	m12 := Metric{
 		ID:          "DCMA-12",
@@ -673,7 +741,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 		Summary:     fmt.Sprintf("CPT on %s: %s", cptCritCode, cptReason),
 	}
 
-	// 13. CPLI = (CPL + TotalFloat) / CPL
+	// 13. CPLI = (CPL + TotalFloat) / CPL (computed in consistent working-day units)
 	cplMin := cptMakespanMin
 	if dataDate != nil && maxEarlyEnd != nil && maxEarlyEnd.After(*dataDate) {
 		calCPL := defaultCal.WorkingMinutesBetween(*dataDate, *maxEarlyEnd)
@@ -681,16 +749,17 @@ func Assess(doc *xer.Document, opts Options) Report {
 			cplMin = calCPL
 		}
 	}
-	cpliApp := cplMin > 0
+	cplDaysE4 := toDaysE4(cplMin, defaultMPD)
+	cpliApp := cplDaysE4 > 0
 	var cpliE4 int64 = 10000
 	if cpliApp {
-		num := cplMin + rep.ProjectFloatMinutes
+		num := cplDaysE4 + projFloatDaysE4
 		if num < 0 {
 			cpliE4 = 0
-		} else if num > (math.MaxInt64-cplMin/2)/10000 {
-			cpliE4 = (num/cplMin)*10000 + ((num%cplMin)*10000+cplMin/2)/cplMin
+		} else if num > (math.MaxInt64-cplDaysE4/2)/10000 {
+			cpliE4 = (num/cplDaysE4)*10000 + ((num%cplDaysE4)*10000+cplDaysE4/2)/cplDaysE4
 		} else {
-			cpliE4 = (num*10000 + cplMin/2) / cplMin
+			cpliE4 = (num*10000 + cplDaysE4/2) / cplDaysE4
 		}
 	}
 	m13 := Metric{
@@ -757,7 +826,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 	return rep
 }
 
-func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map[string]*xer.Calendar, primaryProjs map[string]bool) (pass bool, baseMakespanMin int64, slipMin int64, delayMin int64, critCode string, reason string) {
+func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map[string]*xer.Calendar, primaryProjs map[string]bool, projMap map[string]*xer.Project, dataDate *time.Time) (pass bool, baseMakespanMin int64, slipMin int64, delayMin int64, critCode string, reason string) {
 	defaultMinPerDay := int64(480)
 	if defaultCal != nil && defaultCal.MinutesPerDay > 0 {
 		defaultMinPerDay = defaultCal.MinutesPerDay
@@ -895,20 +964,43 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 		return "", false
 	}
 
-	hasFinishSucc := make(map[string]bool, len(active))
-	for _, pr := range doc.Predecessors {
-		if _, ok1 := active[pr.PredTaskID]; !ok1 {
-			continue
+	seedSet := make(map[string]bool)
+	taskStartOffsetTicks := func(id string) int64 {
+		t := active[id]
+		dd := dataDate
+		if p := projMap[t.ProjID]; p != nil && p.LastRecalcTime != nil {
+			dd = p.LastRecalcTime
 		}
-		if _, ok2 := active[pr.TaskID]; !ok2 {
-			continue
+		if dd == nil {
+			return 0
 		}
-		if pr.PredType == "" || pr.PredType == "PR_FS" || pr.PredType == "PR_FF" {
-			hasFinishSucc[pr.PredTaskID] = true
+		cal := calMap[t.ClndrID]
+		if cal == nil {
+			cal = defaultCal
 		}
+		var floor *time.Time
+		if t.ConstraintDate != "" {
+			switch t.ConstraintType {
+			case "CS_MSO", "CS_MSOA", "CS_SNET", "CS_MANDSTART":
+				if ct, ok := xer.ParseXERDate(t.ConstraintDate); ok {
+					floor = &ct
+				}
+			}
+		}
+		if floor == nil && len(preds[id]) == 0 && t.EarlyStartTime != nil && t.EarlyStartTime.After(*dd) {
+			floor = t.EarlyStartTime
+		}
+		if floor == nil || !floor.After(*dd) {
+			return 0
+		}
+		mins := cal.WorkingMinutesBetween(*dd, *floor)
+		if mins <= 0 {
+			return 0
+		}
+		return minToTicks(mins, taskMPD(id))
 	}
 
-	forwardPass := func(boostID string, boostTicks int64, pinBaseES, pinBaseEF map[string]int64) (makespan int64, es map[string]int64, ef map[string]int64, blockedBy string) {
+	forwardPass := func(boostID string, boostTicks int64, pinBaseES, pinBaseEF map[string]int64, measureSeeds map[string]bool) (makespan int64, es map[string]int64, ef map[string]int64, blockedBy string) {
 		es = make(map[string]int64, len(order))
 		ef = make(map[string]int64, len(order))
 		for _, id := range order {
@@ -916,7 +1008,7 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 			if id == boostID {
 				dur += boostTicks
 			}
-			start := int64(0)
+			start := taskStartOffsetTicks(id)
 			for _, pe := range preds[id] {
 				pID := pe.succID
 				pES := es[pID]
@@ -965,16 +1057,18 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 			}
 			es[id] = start
 			ef[id] = finish
-			if pinBaseEF == nil || !hasFinishSucc[id] {
-				if finish > makespan {
+			if len(measureSeeds) > 0 {
+				if measureSeeds[id] && finish > makespan {
 					makespan = finish
 				}
+			} else if finish > makespan {
+				makespan = finish
 			}
 		}
 		return makespan, es, ef, blockedBy
 	}
 
-	baseMakespanTicks, baseES, baseEF, _ := forwardPass("", 0, nil, nil)
+	baseMakespanTicks, baseES, baseEF, _ := forwardPass("", 0, nil, nil, nil)
 	if baseMakespanTicks == 0 {
 		return true, 0, 0, 600 * defaultMinPerDay, "milestone-only", "zero remaining CPM duration"
 	}
@@ -1009,17 +1103,29 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 	}
 
 	var terminalAtMakespan []string
+	var leafTerminalAtMakespan []string
 	var drivingTerminalAtMakespan []string
+	var drivingLeafAtMakespan []string
 	for _, id := range order {
 		if baseEF[id] == baseMakespanTicks {
 			terminalAtMakespan = append(terminalAtMakespan, id)
+			if len(adj[id]) == 0 {
+				leafTerminalAtMakespan = append(leafTerminalAtMakespan, id)
+			}
 			if active[id].DrivingPathFlag {
 				drivingTerminalAtMakespan = append(drivingTerminalAtMakespan, id)
+				if len(adj[id]) == 0 {
+					drivingLeafAtMakespan = append(drivingLeafAtMakespan, id)
+				}
 			}
 		}
 	}
 	seeds := terminalAtMakespan
-	if hasDrivingFlag && len(drivingTerminalAtMakespan) > 0 {
+	if hasDrivingFlag && len(drivingLeafAtMakespan) > 0 {
+		seeds = drivingLeafAtMakespan
+	} else if len(leafTerminalAtMakespan) > 0 {
+		seeds = leafTerminalAtMakespan
+	} else if hasDrivingFlag && len(drivingTerminalAtMakespan) > 0 {
 		seeds = drivingTerminalAtMakespan
 	}
 
@@ -1038,6 +1144,7 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 		}
 	}
 	for _, seed := range seeds {
+		seedSet[seed] = true
 		enqueueEvent(seed, true)
 	}
 
@@ -1126,7 +1233,7 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 		critCode = bestID
 	}
 
-	newMakespanTicks, _, _, blockedBy := forwardPass(bestID, delayTicks, baseES, baseEF)
+	newMakespanTicks, _, _, blockedBy := forwardPass(bestID, delayTicks, baseES, baseEF, seedSet)
 	slipTicks := newMakespanTicks - baseMakespanTicks
 	slipMin = ticksToMin(slipTicks, minPerDay)
 

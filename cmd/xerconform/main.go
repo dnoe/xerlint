@@ -32,6 +32,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	jsonOut := fs.Bool("json", false, "Emit JSON report")
 	showVer := fs.Bool("version", false, "Print version")
 	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
 		return 2
 	}
 	if *showVer {
@@ -76,6 +79,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "\nPassed: %d  Failed: %d  Skipped: %d\n", rep.Passed, rep.Failed, rep.Skipped)
 	}
 	if rep.Failed > 0 {
+		return 1
+	}
+	if rep.Passed == 0 && rep.Failed == 0 {
+		fmt.Fprintln(stderr, "xerconform: no conformance cases matched")
 		return 1
 	}
 	return 0

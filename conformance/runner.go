@@ -254,7 +254,10 @@ func Run(ctx context.Context, cfg Config) (*SuiteReport, error) {
 			return 0, nil, dErr
 		}
 		defer resp.Body.Close()
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		b, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if readErr != nil {
+			return resp.StatusCode, nil, readErr
+		}
 		return resp.StatusCode, b, nil
 	}
 

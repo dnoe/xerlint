@@ -109,6 +109,9 @@ func FormatScaledInt64(v int64, scale int) string {
 	if scale <= 0 {
 		return fmt.Sprintf("%d", v)
 	}
+	if scale > 18 {
+		scale = 18
+	}
 	neg := v < 0
 	var u uint64
 	if neg {

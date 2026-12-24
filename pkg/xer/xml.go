@@ -210,6 +210,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		isBase        bool
 		workdays      [7]bool
 		weekDaySet    [7]bool
+		weekShifts    [7][]ShiftInterval
 		holidays      map[string]bool
 		workOverrides map[string]bool
 	}
@@ -221,6 +222,11 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 	var curCal *mspCal
 	var curWeekday int
 	var curDayWorking bool
+	var curWeekShifts []ShiftInterval
+	var curWorkFrom string
+	var curWorkTo string
+	var curWDExcFrom string
+	var curWDExcTo string
 	var inBaseline bool
 	var curBaseNum string
 	var curBaseStart string
@@ -330,7 +336,16 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 			case name == "WeekDay" && curCal != nil:
 				curWeekday = 0
 				curDayWorking = false
+				curWeekShifts = nil
+				curWDExcFrom = ""
+				curWDExcTo = ""
+			case name == "WorkingTime" && curCal != nil:
+				curWorkFrom = ""
+				curWorkTo = ""
 			case name == "Exception" && curCal != nil:
+				if recErr := bumpRecords("Exception"); recErr != nil {
+					return nil, recErr
+				}
 				inException = true
 				curExcFrom = ""
 				curExcTo = ""
@@ -473,7 +488,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 					}
 				case "DayType":
 					if parent == "WeekDay" {
-						if d, err := strconv.Atoi(val); err == nil && d >= 1 && d <= 7 {
+						if d, err := strconv.Atoi(val); err == nil && d >= 0 && d <= 7 {
 							curWeekday = d
 						}
 					}
@@ -481,11 +496,62 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 					if parent == "WeekDay" {
 						curDayWorking = val == "1" || strings.EqualFold(val, "true")
 					}
+				case "FromDate":
+					if parent == "TimePeriod" && !inException {
+						curWDExcFrom = val
+					}
+				case "ToDate":
+					if parent == "TimePeriod" && !inException {
+						curWDExcTo = val
+					}
+				case "FromTime":
+					if parent == "WorkingTime" {
+						curWorkFrom = val
+					}
+				case "ToTime":
+					if parent == "WorkingTime" {
+						curWorkTo = val
+					}
+				case "WorkingTime":
+					if sMin, ok1 := parseHHMM(curWorkFrom); ok1 {
+						if eMin, ok2 := parseHHMM(curWorkTo); ok2 {
+							if iv, ok := makeShiftInterval(sMin, eMin); ok {
+								curWeekShifts = append(curWeekShifts, iv)
+							}
+						}
+					}
+					curWorkFrom = ""
+					curWorkTo = ""
 				case "WeekDay":
 					if curWeekday >= 1 && curWeekday <= 7 {
 						curCal.workdays[curWeekday-1] = curDayWorking
 						curCal.weekDaySet[curWeekday-1] = true
+						if curDayWorking && len(curWeekShifts) > 0 {
+							curCal.weekShifts[curWeekday-1] = normalizeShiftIntervals(curWeekShifts)
+						} else if !curDayWorking {
+							curCal.weekShifts[curWeekday-1] = nil
+						}
+					} else if curWeekday == 0 && curWDExcFrom != "" {
+						if fromT, okF := ParseXERDate(curWDExcFrom); okF {
+							toT := fromT
+							if t2, okT := ParseXERDate(curWDExcTo); okT && !t2.Before(fromT) {
+								toT = t2
+							}
+							startDay := time.Date(fromT.Year(), fromT.Month(), fromT.Day(), 0, 0, 0, 0, time.UTC)
+							endDay := time.Date(toT.Year(), toT.Month(), toT.Day(), 0, 0, 0, 0, time.UTC)
+							for d, steps := startDay, 0; !d.After(endDay) && steps < 366; d, steps = d.AddDate(0, 0, 1), steps+1 {
+								dt := d.Format("2006-01-02")
+								if curDayWorking {
+									curCal.workOverrides[dt] = true
+								} else {
+									curCal.holidays[dt] = true
+								}
+							}
+						}
 					}
+					curWeekShifts = nil
+					curWDExcFrom = ""
+					curWDExcTo = ""
 				case "Calendar":
 					rawCals = append(rawCals, *curCal)
 					curCal = nil
@@ -739,19 +805,36 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		rc := &rawCals[idx]
 		wd, exH, exW := resolveCal(rc)
 		var wm [7]int64
+		var ws [7][]ShiftInterval
+		var totalDayMin int64
+		var workDayCount int64
 		for d := 0; d < 7; d++ {
 			if wd[d] {
-				wm[d] = minutesPerDay
+				if len(rc.weekShifts[d]) > 0 {
+					ws[d] = rc.weekShifts[d]
+					wm[d] = sumShiftIntervalMinutes(ws[d])
+				} else {
+					wm[d] = minutesPerDay
+				}
+				if wm[d] > 0 {
+					totalDayMin += wm[d]
+					workDayCount++
+				}
 			}
+		}
+		calMinPerDay := minutesPerDay
+		if workDayCount > 0 {
+			calMinPerDay = totalDayMin / workDayCount
 		}
 		doc.Calendars = append(doc.Calendars, Calendar{
 			ClndrID:           rc.uid,
 			ProjID:            proj.ProjID,
 			Name:              rc.name,
 			IsDefault:         rc.uid == defaultCalID || (defaultCalID == "" && idx == 0),
-			DayHoursE4:        MinutesToHoursE4(minutesPerDay),
-			MinutesPerDay:     minutesPerDay,
+			DayHoursE4:        MinutesToHoursE4(calMinPerDay),
+			MinutesPerDay:     calMinPerDay,
 			WeekMinutes:       wm,
+			WeekShifts:        ws,
 			Workdays:          wd,
 			ExceptionHolidays: exH,
 			ExceptionWorkdays: exW,

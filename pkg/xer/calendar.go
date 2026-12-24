@@ -56,15 +56,11 @@ func parseCalendarDataFull(raw string, dayHoursE4 int64) (
 		return weekMin, workdays, weekShifts, holidays, workOverrides, excWorkShifts
 	}
 
-	// Parse DaysOfWeek section: look for "(0||1(" .. "(0||7("
+	// Parse DaysOfWeek section: walk direct children of DaysOfWeek "(0||1()(...))" .. "(0||7()(...))"
+	parsedAnyDay := false
 	if section := extractSectionBlock(raw, "DaysOfWeek"); section != "" {
-		for p6Day := 1; p6Day <= 7; p6Day++ {
-			marker := "(0||" + strconv.Itoa(p6Day) + "("
-			pos := strings.Index(section, marker)
-			if pos < 0 {
-				continue
-			}
-			block := extractParenBlock(section[pos:])
+		for p6Day, block := range extractDirectDayBlocks(section) {
+			parsedAnyDay = true
 			ivs := parseShiftIntervals(block)
 			mins := sumShiftIntervalMinutes(ivs)
 			wdIdx := p6Day - 1 // 0=Sun..6=Sat
@@ -74,15 +70,9 @@ func parseCalendarDataFull(raw string, dayHoursE4 int64) (
 		}
 	}
 
-	// Fallback if DaysOfWeek wasn't present or yielded zero working days.
-	anyWorkday := false
-	for _, w := range workdays {
-		if w {
-			anyWorkday = true
-			break
-		}
-	}
-	if !anyWorkday {
+	// Fallback only if DaysOfWeek wasn't present or had no weekday entries.
+	// Exception-only calendars with explicit empty DaysOfWeek blocks are preserved as-is.
+	if !parsedAnyDay {
 		defShifts := defaultShiftsForMinutes(defaultMin)
 		for wd := 1; wd <= 5; wd++ {
 			weekMin[wd] = defaultMin
@@ -191,9 +181,61 @@ func extractParenBlock(s string) string {
 	return s[start:]
 }
 
+func extractDirectDayBlocks(section string) map[int]string {
+	out := make(map[int]string, 7)
+	// Locate direct child weekday nodes inside:
+	//   "(0||DaysOfWeek()(0||1()(...))(0||2()(...))...)"
+	// or wrapped form:
+	//   "(0||DaysOfWeek()((0||1()(...))(0||2()(...))...))"
+	idx := strings.Index(section, "DaysOfWeek")
+	if idx < 0 {
+		return out
+	}
+	rest := section[idx+len("DaysOfWeek"):]
+	// Strip the single trailing ')' closing the outer DaysOfWeek node if present.
+	if section[0] == '(' && strings.HasSuffix(rest, ")") {
+		rest = rest[:len(rest)-1]
+	}
+	// If there is an empty value "()", skip past it.
+	trimmed := strings.TrimLeft(rest, " \t\r\n")
+	if strings.HasPrefix(trimmed, "()") {
+		rest = trimmed[2:]
+	}
+	// If remaining children are wrapped in a single "(...)" containing "(0||", unwrap once.
+	trimmed = strings.TrimLeft(rest, " \t\r\n")
+	if strings.HasPrefix(trimmed, "(") && !strings.HasPrefix(trimmed, "(0||") {
+		blk := extractParenBlock(trimmed)
+		if len(blk) >= 2 && strings.Contains(blk, "(0||") {
+			rest = blk[1 : len(blk)-1]
+		}
+	}
+	// Walk direct child nodes at depth 0 of rest.
+	pos := 0
+	for pos < len(rest) {
+		rel := strings.IndexByte(rest[pos:], '(')
+		if rel < 0 {
+			break
+		}
+		abs := pos + rel
+		blk := extractParenBlock(rest[abs:])
+		if len(blk) == 0 {
+			break
+		}
+		// Match "(0||<day>(" where <day> is 1..7.
+		if strings.HasPrefix(blk, "(0||") && len(blk) >= 6 && blk[4] >= '1' && blk[4] <= '7' && blk[5] == '(' {
+			out[int(blk[4]-'0')] = blk
+		}
+		pos = abs + len(blk)
+	}
+	return out
+}
+
 func makeShiftInterval(startMin, endMin int64) (ShiftInterval, bool) {
 	if startMin < 0 || startMin > 1440 || endMin < 0 || endMin > 1440 {
 		return ShiftInterval{}, false
+	}
+	if endMin == 1439 {
+		endMin = 1440
 	}
 	if endMin > startMin {
 		return ShiftInterval{StartMin: startMin, EndMin: endMin}, true
