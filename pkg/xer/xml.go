@@ -164,6 +164,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		milestone   bool
 		isNull      bool
 		inactive    bool
+		external    bool
 		duration    string
 		remDuration string
 		start       string
@@ -617,6 +618,8 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 						curTask.isNull = val == "1" || strings.EqualFold(val, "true")
 					case "Active":
 						curTask.inactive = val == "0" || strings.EqualFold(val, "false")
+					case "ExternalTask":
+						curTask.external = val == "1" || strings.EqualFold(val, "true")
 					case "Duration":
 						curTask.duration = val
 					case "RemainingDuration":
@@ -885,12 +888,12 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		})
 		return wbsID
 	}
-	// Identify excluded tasks (UID=0 project root, IsNull=1 blank rows, Active=0 inactive tasks)
+	// Identify excluded tasks (UID=0 project root, IsNull=1 blank rows, Active=0 inactive tasks, ExternalTask=1 stubs)
 	// and precompute successor presence for Finish Milestone classification.
 	excludedTaskUIDs := map[string]bool{"0": true}
 	validTaskUIDs := map[string]bool{}
 	for _, rt := range rawTasks {
-		if rt.uid == "" || rt.uid == "0" || rt.isNull || rt.inactive {
+		if rt.uid == "" || rt.uid == "0" || rt.isNull || rt.inactive || rt.external {
 			if rt.uid != "" {
 				excludedTaskUIDs[rt.uid] = true
 			}
@@ -928,10 +931,11 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 				validPreds = append(validPreds, rp)
 			}
 		}
+		durMin := parseISO8601DurationMinutes(rt.duration)
 		taskType := "TT_Task"
 		if rt.summary {
 			taskType = "TT_WBS"
-		} else if rt.milestone {
+		} else if rt.milestone && durMin == 0 {
 			if len(validPreds) > 0 && !hasSuccUID[rt.uid] {
 				taskType = "TT_FinMile"
 			} else {
@@ -942,6 +946,15 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		if rt.pctComp != "" {
 			if p, err := strconv.ParseInt(rt.pctComp, 10, 64); err == nil {
 				pctBps = p * 100
+			} else {
+				doc.appendDiagnostic(Diagnostic{
+					Severity: SeverityWarning,
+					Code:     "WARN_INVALID_NUMBER",
+					Table:    "TASK",
+					RecordID: rt.uid,
+					Field:    "phys_complete_pct",
+					Message:  fmt.Sprintf("invalid MSPDI PercentComplete %q on task UID %s", rt.pctComp, rt.uid),
+				})
 			}
 		}
 		status := "TK_NotStart"
@@ -950,7 +963,6 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		} else if pctBps > 0 || rt.actStart != "" {
 			status = "TK_Active"
 		}
-		durMin := parseISO8601DurationMinutes(rt.duration)
 		remMin := durMin
 		if rt.remDuration != "" {
 			remMin = parseISO8601DurationMinutes(rt.remDuration)
@@ -962,29 +974,61 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		hasTF := false
 		if rt.totalSlack != "" {
 			if tenths, err := strconv.ParseInt(rt.totalSlack, 10, 64); err == nil {
-				tfMin = tenths / 10
+				tfMin = roundDiv10(tenths)
 				hasTF = true
+			} else {
+				doc.appendDiagnostic(Diagnostic{
+					Severity: SeverityWarning,
+					Code:     "WARN_INVALID_NUMBER",
+					Table:    "TASK",
+					RecordID: rt.uid,
+					Field:    "total_float_hr_cnt",
+					Message:  fmt.Sprintf("invalid MSPDI TotalSlack %q on task UID %s", rt.totalSlack, rt.uid),
+				})
 			}
 		}
 		var ffMin int64
 		if rt.freeSlack != "" {
 			if tenths, err := strconv.ParseInt(rt.freeSlack, 10, 64); err == nil {
-				ffMin = tenths / 10
+				ffMin = roundDiv10(tenths)
+			} else {
+				doc.appendDiagnostic(Diagnostic{
+					Severity: SeverityWarning,
+					Code:     "WARN_INVALID_NUMBER",
+					Table:    "TASK",
+					RecordID: rt.uid,
+					Field:    "free_float_hr_cnt",
+					Message:  fmt.Sprintf("invalid MSPDI FreeSlack %q on task UID %s", rt.freeSlack, rt.uid),
+				})
 			}
 		}
 
+		parseDateWarn := func(field, raw string) (string, *time.Time) {
+			norm, t := normalizeMSPDate(raw)
+			if strings.TrimSpace(raw) != "" && t == nil {
+				doc.appendDiagnostic(Diagnostic{
+					Severity: SeverityWarning,
+					Code:     "WARN_INVALID_DATE",
+					Table:    "TASK",
+					RecordID: rt.uid,
+					Field:    field,
+					Message:  fmt.Sprintf("invalid MSPDI date %q in %s on task UID %s", raw, field, rt.uid),
+				})
+			}
+			return norm, t
+		}
 		esRaw := firstNonEmptyStr(rt.earlyStart, rt.start)
 		eeRaw := firstNonEmptyStr(rt.earlyFinish, rt.finish)
-		es, est := normalizeMSPDate(esRaw)
-		ee, eet := normalizeMSPDate(eeRaw)
-		ls, lst := normalizeMSPDate(rt.lateStart)
-		le, let := normalizeMSPDate(rt.lateFinish)
-		as, ast := normalizeMSPDate(rt.actStart)
-		ae, aet := normalizeMSPDate(rt.actFinish)
-		rs, rst := normalizeMSPDate(rt.resume)
-		ts, tst := normalizeMSPDate(rt.baseStart)
-		te, tet := normalizeMSPDate(rt.baseFinish)
-		cd, _ := normalizeMSPDate(rt.cstrDate)
+		es, est := parseDateWarn("early_start_date", esRaw)
+		ee, eet := parseDateWarn("early_end_date", eeRaw)
+		ls, lst := parseDateWarn("late_start_date", rt.lateStart)
+		le, let := parseDateWarn("late_end_date", rt.lateFinish)
+		as, ast := parseDateWarn("act_start_date", rt.actStart)
+		ae, aet := parseDateWarn("act_end_date", rt.actFinish)
+		rs, rst := parseDateWarn("restart_date", rt.resume)
+		ts, tst := parseDateWarn("target_start_date", rt.baseStart)
+		te, tet := parseDateWarn("target_end_date", rt.baseFinish)
+		cd, _ := parseDateWarn("cstr_date", rt.cstrDate)
 
 		calID := rt.calUID
 		if calID == "" || calID == "0" || strings.HasPrefix(calID, "-") {
@@ -1055,7 +1099,16 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 			default:
 				if rp.lagRaw != "" {
 					if tenths, err := strconv.ParseInt(rp.lagRaw, 10, 64); err == nil {
-						lagMin = tenths / 10
+						lagMin = roundDiv10(tenths)
+					} else {
+						doc.appendDiagnostic(Diagnostic{
+							Severity: SeverityWarning,
+							Code:     "WARN_INVALID_NUMBER",
+							Table:    "TASKPRED",
+							RecordID: strconv.Itoa(predSeq),
+							Field:    "lag_hr_cnt",
+							Message:  fmt.Sprintf("invalid MSPDI LinkLag %q on %s->%s", rp.lagRaw, rp.predUID, rt.uid),
+						})
 					}
 				}
 			}
@@ -1263,6 +1316,13 @@ func mapMSPConstraint(c string) string {
 	default:
 		return c
 	}
+}
+
+func roundDiv10(tenths int64) int64 {
+	if tenths >= 0 {
+		return (tenths + 5) / 10
+	}
+	return (tenths - 5) / 10
 }
 
 func firstNonEmptyStr(vals ...string) string {

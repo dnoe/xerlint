@@ -381,7 +381,8 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			out.WriteByte('\n')
 			continue
 		}
-		if line == "%E" || strings.HasPrefix(line, "%E\t") {
+		trimmedEOF := strings.TrimRight(line, " \t\r")
+		if trimmedEOF == "%E" || strings.HasPrefix(trimmedEOF, "%E\t") {
 			flushPendingRow()
 			curTable = ""
 			fields = nil

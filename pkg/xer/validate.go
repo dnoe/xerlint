@@ -16,12 +16,26 @@ func ValidateDocument(doc *Document) {
 	projDataDate := map[string]*Project{}
 	for i := range doc.Projects {
 		p := &doc.Projects[i]
-		projDataDate[p.ProjID] = p
+		if p.ProjID != "" {
+			if _, exists := projDataDate[p.ProjID]; exists {
+				doc.appendDiagnostic(Diagnostic{
+					Severity: SeverityError,
+					Code:     "ERR_DUPLICATE_PROJ_ID",
+					Table:    "PROJECT",
+					RecordID: p.ProjID,
+					Field:    "proj_id",
+					Message:  fmt.Sprintf("duplicate proj_id %q", p.ProjID),
+				})
+				continue
+			}
+			projDataDate[p.ProjID] = p
+		}
 	}
 
 	wbsSet := make(map[string]bool, len(doc.WBS))
 	wbsParent := make(map[string]string, len(doc.WBS))
 	wbsProjNode := make(map[string]bool, len(doc.WBS))
+	wbsProj := make(map[string]string, len(doc.WBS))
 	for _, w := range doc.WBS {
 		if w.WBSID == "" {
 			continue
@@ -40,6 +54,7 @@ func ValidateDocument(doc *Document) {
 		wbsSet[w.WBSID] = true
 		wbsParent[w.WBSID] = w.ParentWBSID
 		wbsProjNode[w.WBSID] = w.ProjNode
+		wbsProj[w.WBSID] = w.ProjID
 	}
 	for _, w := range doc.WBS {
 		if w.ParentWBSID != "" && !wbsSet[w.ParentWBSID] && !w.ProjNode {
@@ -75,7 +90,7 @@ func ValidateDocument(doc *Document) {
 			pathIdx[cur] = len(path)
 			path = append(path, cur)
 			next := wbsParent[cur]
-			if wbsProjNode[cur] && next != cur {
+			if wbsProjNode[cur] && next != cur && !wbsSet[next] {
 				next = ""
 			}
 			if next == "" || !wbsSet[next] {
@@ -109,6 +124,17 @@ func ValidateDocument(doc *Document) {
 	calSet := make(map[string]bool, len(doc.Calendars))
 	for _, c := range doc.Calendars {
 		if c.ClndrID != "" {
+			if calSet[c.ClndrID] {
+				doc.appendDiagnostic(Diagnostic{
+					Severity: SeverityError,
+					Code:     "ERR_DUPLICATE_CLNDR_ID",
+					Table:    "CALENDAR",
+					RecordID: c.ClndrID,
+					Field:    "clndr_id",
+					Message:  fmt.Sprintf("duplicate clndr_id %q", c.ClndrID),
+				})
+				continue
+			}
 			calSet[c.ClndrID] = true
 		}
 	}
@@ -116,6 +142,17 @@ func ValidateDocument(doc *Document) {
 	rsrcSet := make(map[string]bool, len(doc.Resources))
 	for _, r := range doc.Resources {
 		if r.RsrcID != "" {
+			if rsrcSet[r.RsrcID] {
+				doc.appendDiagnostic(Diagnostic{
+					Severity: SeverityError,
+					Code:     "ERR_DUPLICATE_RSRC_ID",
+					Table:    "RSRC",
+					RecordID: r.RsrcID,
+					Field:    "rsrc_id",
+					Message:  fmt.Sprintf("duplicate rsrc_id %q", r.RsrcID),
+				})
+				continue
+			}
 			rsrcSet[r.RsrcID] = true
 		}
 	}
@@ -164,6 +201,16 @@ func ValidateDocument(doc *Document) {
 				Field:    "wbs_id",
 				Message:  fmt.Sprintf("activity %s (%s) references non-existent wbs_id %s", t.TaskCode, t.TaskID, t.WBSID),
 			})
+		} else if len(doc.WBS) > 0 && t.WBSID != "" && t.ProjID != "" && wbsProj[t.WBSID] != "" && wbsProj[t.WBSID] != t.ProjID {
+			doc.appendDiagnostic(Diagnostic{
+				Severity: SeverityWarning,
+				Code:     "WARN_CROSS_PROJECT_WBS_FK",
+				Line:     t.Line,
+				Table:    "TASK",
+				RecordID: t.TaskID,
+				Field:    "wbs_id",
+				Message:  fmt.Sprintf("activity %s (%s) in project %s references wbs_id %s belonging to project %s", t.TaskCode, t.TaskID, t.ProjID, t.WBSID, wbsProj[t.WBSID]),
+			})
 		}
 		if len(doc.Calendars) > 0 && t.ClndrID != "" && !calSet[t.ClndrID] {
 			doc.appendDiagnostic(Diagnostic{
@@ -174,6 +221,17 @@ func ValidateDocument(doc *Document) {
 				RecordID: t.TaskID,
 				Field:    "clndr_id",
 				Message:  fmt.Sprintf("activity %s (%s) references non-existent clndr_id %s", t.TaskCode, t.TaskID, t.ClndrID),
+			})
+		}
+		if len(doc.Resources) > 0 && t.PrimaryRsrcID != "" && !rsrcSet[t.PrimaryRsrcID] {
+			doc.appendDiagnostic(Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_ORPHAN_PRIMARY_RSRC_FK",
+				Line:     t.Line,
+				Table:    "TASK",
+				RecordID: t.TaskID,
+				Field:    "rsrc_id",
+				Message:  fmt.Sprintf("activity %s (%s) references non-existent primary rsrc_id %s", t.TaskCode, t.TaskID, t.PrimaryRsrcID),
 			})
 		}
 
@@ -187,6 +245,39 @@ func ValidateDocument(doc *Document) {
 				RecordID: t.TaskID,
 				Field:    "early_end_date",
 				Message:  fmt.Sprintf("activity %s early_end_date (%s) precedes early_start_date (%s)", t.TaskCode, t.EarlyEnd, t.EarlyStart),
+			})
+		}
+		if t.LateStartTime != nil && t.LateEndTime != nil && t.LateEndTime.Before(*t.LateStartTime) {
+			doc.appendDiagnostic(Diagnostic{
+				Severity: SeverityError,
+				Code:     "ERR_INVERTED_LATE_DATES",
+				Line:     t.Line,
+				Table:    "TASK",
+				RecordID: t.TaskID,
+				Field:    "late_end_date",
+				Message:  fmt.Sprintf("activity %s late_end_date (%s) precedes late_start_date (%s)", t.TaskCode, t.LateEnd, t.LateStart),
+			})
+		}
+		if t.StatusCode == "TK_NotStart" && (t.ActualStartTime != nil || t.ActualEndTime != nil) {
+			doc.appendDiagnostic(Diagnostic{
+				Severity: SeverityWarning,
+				Code:     "WARN_STATUS_DATE_CONTRADICTION",
+				Line:     t.Line,
+				Table:    "TASK",
+				RecordID: t.TaskID,
+				Field:    "status_code",
+				Message:  fmt.Sprintf("not-started activity %s has actual start/finish dates", t.TaskCode),
+			})
+		}
+		if t.StatusCode == "TK_Complete" && t.RemainDrtnMin > 0 {
+			doc.appendDiagnostic(Diagnostic{
+				Severity: SeverityWarning,
+				Code:     "WARN_COMPLETE_REMAINING_DURATION",
+				Line:     t.Line,
+				Table:    "TASK",
+				RecordID: t.TaskID,
+				Field:    "remain_drtn_hr_cnt",
+				Message:  fmt.Sprintf("completed activity %s still has positive remaining duration (%d min)", t.TaskCode, t.RemainDrtnMin),
 			})
 		}
 		if t.TargetStartTime != nil && t.TargetEndTime != nil && t.TargetEndTime.Before(*t.TargetStartTime) {
@@ -279,7 +370,43 @@ func ValidateDocument(doc *Document) {
 		inDeg[t.TaskID] = 0
 	}
 
+	seenTaskPredID := make(map[string]bool, len(doc.Predecessors))
+	seenLogicLink := make(map[string]bool, len(doc.Predecessors))
 	for _, pr := range doc.Predecessors {
+		if pr.TaskPredID != "" {
+			if seenTaskPredID[pr.TaskPredID] {
+				doc.appendDiagnostic(Diagnostic{
+					Severity: SeverityError,
+					Code:     "ERR_DUPLICATE_TASKPRED_ID",
+					Line:     pr.Line,
+					Table:    "TASKPRED",
+					RecordID: pr.TaskPredID,
+					Field:    "task_pred_id",
+					Message:  fmt.Sprintf("duplicate task_pred_id %q", pr.TaskPredID),
+				})
+			} else {
+				seenTaskPredID[pr.TaskPredID] = true
+			}
+		}
+		if pr.TaskID != "" && pr.PredTaskID != "" {
+			pt := pr.PredType
+			if pt == "" {
+				pt = "PR_FS"
+			}
+			linkKey := pr.TaskID + "\x00" + pr.PredTaskID + "\x00" + pt
+			if seenLogicLink[linkKey] {
+				doc.appendDiagnostic(Diagnostic{
+					Severity: SeverityWarning,
+					Code:     "WARN_DUPLICATE_LOGIC_LINK",
+					Line:     pr.Line,
+					Table:    "TASKPRED",
+					RecordID: pr.TaskPredID,
+					Message:  fmt.Sprintf("duplicate %s relationship from %s to %s", pt, pr.PredTaskID, pr.TaskID),
+				})
+			} else {
+				seenLogicLink[linkKey] = true
+			}
+		}
 		_, okSucc := taskByID[pr.TaskID]
 		_, okPred := taskByID[pr.PredTaskID]
 		if !okSucc {
@@ -321,7 +448,22 @@ func ValidateDocument(doc *Document) {
 	}
 
 	// Validate TASKRSRC foreign keys.
+	seenTaskRsrcID := make(map[string]bool, len(doc.TaskResources))
 	for _, tr := range doc.TaskResources {
+		if tr.TaskRsrcID != "" {
+			if seenTaskRsrcID[tr.TaskRsrcID] {
+				doc.appendDiagnostic(Diagnostic{
+					Severity: SeverityError,
+					Code:     "ERR_DUPLICATE_TASKRSRC_ID",
+					Table:    "TASKRSRC",
+					RecordID: tr.TaskRsrcID,
+					Field:    "taskrsrc_id",
+					Message:  fmt.Sprintf("duplicate taskrsrc_id %q", tr.TaskRsrcID),
+				})
+			} else {
+				seenTaskRsrcID[tr.TaskRsrcID] = true
+			}
+		}
 		if _, ok := taskByID[tr.TaskID]; !ok {
 			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,

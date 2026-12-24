@@ -266,7 +266,7 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 		}
 
 		switch {
-		case bytes.Equal(rawLine, []byte("%E")) || bytes.HasPrefix(rawLine, []byte("%E\t")):
+		case isEOFMarker(rawLine):
 			flushPendingRow()
 			sawEOF = true
 			curTableName = ""
@@ -508,6 +508,32 @@ func (d *Document) addNumDiag(line int, table, recID, field, raw string, err err
 		Field:    field,
 		Message:  fmt.Sprintf("invalid %s.%s %q: %v", table, field, raw, err),
 	})
+}
+
+func isEOFMarker(line []byte) bool {
+	trimmed := bytes.TrimRight(line, " \t\r")
+	return bytes.Equal(trimmed, []byte("%E")) || bytes.HasPrefix(trimmed, []byte("%E\t"))
+}
+
+func (d *Document) parseScaledField(line int, table, recID, field, raw string, scale int) int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	v, err := ParseScaledInt64(raw, scale)
+	if err != nil {
+		d.appendDiagnostic(Diagnostic{
+			Severity: SeverityWarning,
+			Code:     "WARN_INVALID_NUMBER",
+			Line:     line,
+			Table:    table,
+			RecordID: recID,
+			Field:    field,
+			Message:  fmt.Sprintf("invalid numeric value %q in %s.%s: %v", raw, table, field, err),
+		})
+		return 0
+	}
+	return v
 }
 
 func (d *Document) parseHoursField(line int, table, recID, field, raw string) int64 {
@@ -770,10 +796,10 @@ func (d *Document) ingestRow(table string, line int, colIdx map[string]int, row 
 		tq := d.parseHoursField(line, table, trid, "target_qty", colGet(colIdx, row, "target_qty"))
 		rq := d.parseHoursField(line, table, trid, "remain_qty", colGet(colIdx, row, "remain_qty"))
 		aq := d.parseHoursField(line, table, trid, "act_reg_qty", colGet(colIdx, row, "act_reg_qty"))
-		tc, _ := ParseScaledInt64(colGet(colIdx, row, "target_cost"), 2)
-		rc, _ := ParseScaledInt64(colGet(colIdx, row, "remain_cost"), 2)
-		ac, _ := ParseScaledInt64(colGet(colIdx, row, "act_reg_cost"), 2)
-		cpq, _ := ParseScaledInt64(colGet(colIdx, row, "cost_per_qty"), 4)
+		tc := d.parseScaledField(line, table, trid, "target_cost", colGet(colIdx, row, "target_cost"), 2)
+		rc := d.parseScaledField(line, table, trid, "remain_cost", colGet(colIdx, row, "remain_cost"), 2)
+		ac := d.parseScaledField(line, table, trid, "act_reg_cost", colGet(colIdx, row, "act_reg_cost"), 2)
+		cpq := d.parseScaledField(line, table, trid, "cost_per_qty", colGet(colIdx, row, "cost_per_qty"), 4)
 		d.TaskResources = append(d.TaskResources, TaskResource{
 			TaskRsrcID:      trid,
 			TaskID:          colGet(colIdx, row, "task_id"),
@@ -948,7 +974,7 @@ func CleanXERStream(r io.Reader, w io.Writer, opts CleanOptions) (CleanReport, e
 		if bytes.HasPrefix(line, []byte("%T\t")) {
 			curTable = strings.TrimSpace(string(line[3:]))
 			skipTable = (opts.StripPOBS && curTable == "POBS") || (opts.StripRiskType && curTable == "RISKTYPE")
-		} else if bytes.Equal(line, []byte("%E")) || bytes.HasPrefix(line, []byte("%E\t")) {
+		} else if isEOFMarker(line) {
 			curTable = ""
 			skipTable = false
 		}
