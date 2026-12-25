@@ -18,6 +18,10 @@ import (
 	"github.com/dnoe/xerlint/pkg/xer"
 )
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func TestCLISubcommandsAndMCP(t *testing.T) {
 	raw, err := conformance.EmbeddedTestdata.ReadFile("testdata/valid_p6_r22_clean.xer")
 	if err != nil {
@@ -87,18 +91,32 @@ func TestMCPBoundedLineAndHTTPWarning(t *testing.T) {
 		t.Fatal("expected error for oversized MCP line")
 	}
 
-	// NIT-581: plain http:// non-localhost warning when XERHOOK_API_KEY present
+	// NIT-DBD: refuse plain http:// non-localhost endpoints when sending XERHOOK_API_KEY
 	t.Setenv("XERHOOK_API_KEY", "xh_live_dummy")
 	var out, errBuf bytes.Buffer
-	warnInsecureEndpoint("http://api.example.com/v1/parse", &errBuf)
-	if !strings.Contains(errBuf.String(), "WARNING:") {
-		t.Fatalf("expected http warning, got %q", errBuf.String())
+	if err := validateEndpointSecurity("http://api.example.com/v1/parse"); err == nil {
+		t.Fatal("expected error for non-loopback http:// endpoint")
 	}
-	errBuf.Reset()
-	warnInsecureEndpoint("http://127.0.0.1:8080/v1/parse", &errBuf)
-	warnInsecureEndpoint("https://api.xerhook.dev/v1/parse", &errBuf)
-	if errBuf.Len() != 0 {
-		t.Fatalf("unexpected warning for localhost/https: %q", errBuf.String())
+	if code := callHostedAPI("http://api.example.com/v1/parse", "text/plain", []byte("x"), "", &out, &errBuf, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("must not perform HTTP request to non-loopback http:// endpoint")
+		return nil, nil
+	})}); code != 2 {
+		t.Fatalf("expected exit 2 for non-loopback http:// endpoint, got %d (stderr=%q)", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "refusing to send XERHOOK_API_KEY") {
+		t.Fatalf("expected refusal message on stderr, got %q", errBuf.String())
+	}
+	if err := validateEndpointSecurity("http://127.0.0.1:8080/v1/parse"); err != nil {
+		t.Fatalf("unexpected error for 127.0.0.1: %v", err)
+	}
+	if err := validateEndpointSecurity("http://localhost:8080/v1/parse"); err != nil {
+		t.Fatalf("unexpected error for localhost: %v", err)
+	}
+	if err := validateEndpointSecurity("http://[::1]:8080/v1/parse"); err != nil {
+		t.Fatalf("unexpected error for [::1]: %v", err)
+	}
+	if err := validateEndpointSecurity("https://api.xerhook.dev/v1/parse"); err != nil {
+		t.Fatalf("unexpected error for https: %v", err)
 	}
 	_ = out
 

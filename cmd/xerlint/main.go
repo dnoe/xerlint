@@ -25,7 +25,7 @@ import (
 )
 
 var (
-	version = "0.1.7"
+	version = "0.1.9"
 	commit  = "dev"
 )
 
@@ -605,19 +605,19 @@ func cmdConvert(args []string, stdin io.Reader, stdout, stderr io.Writer, httpCl
 	return code
 }
 
-func warnInsecureEndpoint(reqURL string, stderr io.Writer) {
+func validateEndpointSecurity(reqURL string) error {
 	u, err := url.Parse(reqURL)
 	if err != nil {
-		return
+		return fmt.Errorf("invalid endpoint URL: %w", err)
 	}
 	if !strings.EqualFold(u.Scheme, "http") {
-		return
+		return nil
 	}
 	h := strings.ToLower(u.Hostname())
 	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
-		return
+		return nil
 	}
-	fmt.Fprintf(stderr, "WARNING: sending XERHOOK_API_KEY over unencrypted http:// endpoint (%s); use https://\n", u.Redacted())
+	return fmt.Errorf("refusing to send XERHOOK_API_KEY over unencrypted http:// endpoint (%s); use https://", u.Redacted())
 }
 
 func callHostedAPI(reqURL, contentType string, body []byte, spendCap string, stdout, stderr io.Writer, httpClient *http.Client) int {
@@ -626,7 +626,10 @@ func callHostedAPI(reqURL, contentType string, body []byte, spendCap string, std
 		fmt.Fprintln(stderr, "XERHOOK_API_KEY is not set (get a free 20-unit/mo sandbox key at https://xerhook.dev)")
 		return 3
 	}
-	warnInsecureEndpoint(reqURL, stderr)
+	if err := validateEndpointSecurity(reqURL); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
 	req, err := http.NewRequest(http.MethodPost, reqURL, bytes.NewReader(body))
 	if err != nil {
 		fmt.Fprintf(stderr, "request error: %v\n", err)
