@@ -54,3 +54,14 @@ xerlint mcp
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## GitHub Action
+
+Validate Primavera P6 `.xer` and MS Project MSPDI `.xml` schedules (or run DCMA 14-point audits) offline in CI:
+
+```yaml
+- uses: dnoe/xerlint@main
+  with:
+    files: "schedules/*.xer"
+    command: check
+```
