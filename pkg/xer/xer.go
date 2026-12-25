@@ -91,13 +91,13 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 	}
 
 	var (
-		tableCount      int
-		curTableName    string
-		curFields       []string
-		curIngest       bool
-		colIdx          = map[string]int{}
-		totalRows       int
-		sawEOF          bool
+		tableCount        int
+		curTableName      string
+		curFields         []string
+		curIngest         bool
+		colIdx            = map[string]int{}
+		totalRows         int
+		sawEOF            bool
 		pendingRow        [][]byte
 		pendingTail       []byte
 		pendingTailActive bool
