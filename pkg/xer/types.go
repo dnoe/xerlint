@@ -327,6 +327,9 @@ func (d *Document) appendDiagnostic(diag Diagnostic) {
 		d.errorCount++
 	}
 	if len(d.Diagnostics) >= MaxDiagnostics {
+		if d.diagTruncated && diag.Severity != SeverityError {
+			return
+		}
 		if diag.Severity == SeverityError {
 			for i := len(d.Diagnostics) - 1; i >= 0; i-- {
 				if d.Diagnostics[i].Severity != SeverityError && d.Diagnostics[i].Code != "WARN_DIAGNOSTICS_TRUNCATED" {
@@ -340,6 +343,7 @@ func (d *Document) appendDiagnostic(diag Diagnostic) {
 					return
 				}
 			}
+			return
 		}
 		if !d.diagTruncated {
 			d.diagTruncated = true

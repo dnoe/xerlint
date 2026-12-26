@@ -35,6 +35,17 @@ func TestNoFloatArithmeticInModule(t *testing.T) {
 				pos := fset.Position(id.Pos())
 				t.Errorf("prohibited %s identifier at %s:%d:%d", id.Name, path, pos.Line, pos.Column)
 			}
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				if pkg, ok := sel.X.(*ast.Ident); ok {
+					switch pkg.Name + "." + sel.Sel.Name {
+					case "strconv.ParseFloat", "strconv.FormatFloat", "strconv.AppendFloat",
+						"math.Float32bits", "math.Float64bits", "math.Float32frombits", "math.Float64frombits",
+						"big.Float", "big.NewFloat", "big.ParseFloat":
+						pos := fset.Position(sel.Pos())
+						t.Errorf("prohibited float API %s.%s at %s:%d:%d", pkg.Name, sel.Sel.Name, path, pos.Line, pos.Column)
+					}
+				}
+			}
 			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.FLOAT {
 				pos := fset.Position(lit.Pos())
 				t.Errorf("prohibited float literal %s at %s:%d:%d", lit.Value, path, pos.Line, pos.Column)

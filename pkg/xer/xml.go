@@ -1311,6 +1311,10 @@ func parseISO8601DurationMinutes(raw string) int64 {
 			continue
 		}
 		switch c {
+		case 'Y':
+			if !inTime {
+				totalMinE4 = addSatInt64(totalMinE4, mulSatInt64(vE4, 365*24*60))
+			}
 		case 'W':
 			if !inTime {
 				totalMinE4 = addSatInt64(totalMinE4, mulSatInt64(vE4, 7*24*60))

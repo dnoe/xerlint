@@ -198,7 +198,7 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 				}
 				continue
 			}
-			if !bytes.HasPrefix(rawLine, []byte("ERMHDR")) {
+			if !bytes.HasPrefix(rawLine, []byte("ERMHDR\t")) && !bytes.Equal(rawLine, []byte("ERMHDR")) {
 				return nil, ErrUnknownDialect
 			}
 			seenHeader = true

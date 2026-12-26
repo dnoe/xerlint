@@ -248,6 +248,10 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 			redactCol("actv_code_name", "ACODE")
 		case "UDFTYPE":
 			redactCol("udf_type_label", "UDFL")
+			redactCol("udf_type_name", "UDFN")
+		case "RISKTYPE":
+			redactCol("risk_type", "RT")
+			redactCol("risk_type_name", "RTYPE")
 		case "UDFVALUE":
 			redactCol("udf_text", "UDF")
 			zeroCostCol("udf_number")
