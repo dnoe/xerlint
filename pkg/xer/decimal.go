@@ -34,10 +34,28 @@ func ParseScaledInt64(raw string, scale int) (int64, error) {
 	if s == "" {
 		return 0, ErrInvalidDecimal
 	}
-	// Allow single locale decimal comma when no dot is present (e.g. EU P6 "8,5").
+	// Allow single locale decimal comma when no dot is present (e.g. EU P6 "8,5"),
+	// but strip US thousands separator when formatted as D{1,3},DDD (e.g. "1,000").
 	// Reject multiple separators, scientific notation, NaN, Inf.
 	if strings.IndexByte(s, '.') < 0 && strings.Count(s, ",") == 1 {
-		s = strings.Replace(s, ",", ".", 1)
+		comma := strings.IndexByte(s, ',')
+		intP, fracP := s[:comma], s[comma+1:]
+		allDigits := func(p string) bool {
+			if p == "" {
+				return false
+			}
+			for i := 0; i < len(p); i++ {
+				if p[i] < '0' || p[i] > '9' {
+					return false
+				}
+			}
+			return true
+		}
+		if len(intP) >= 1 && len(intP) <= 3 && intP[0] != '0' && len(fracP) == 3 && allDigits(intP) && allDigits(fracP) {
+			s = intP + fracP
+		} else {
+			s = intP + "." + fracP
+		}
 	}
 	dotIdx := -1
 	for i := 0; i < len(s); i++ {

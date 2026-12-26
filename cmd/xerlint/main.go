@@ -25,7 +25,7 @@ import (
 )
 
 var (
-	version = "0.1.9"
+	version = "0.1.10"
 	commit  = "dev"
 )
 
@@ -69,13 +69,17 @@ func parseFlagsPermuted(fs *flag.FlagSet, args []string) error {
 	return fs.Parse(ordered)
 }
 
+func noRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, &http.Client{Timeout: 30 * time.Second}))
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr, &http.Client{Timeout: 30 * time.Second, CheckRedirect: noRedirect}))
 }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) int {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: noRedirect}
 	}
 	if len(args) == 0 {
 		printUsage(stderr)
@@ -610,14 +614,18 @@ func validateEndpointSecurity(reqURL string) error {
 	if err != nil {
 		return fmt.Errorf("invalid endpoint URL: %w", err)
 	}
-	if !strings.EqualFold(u.Scheme, "http") {
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "https" {
 		return nil
 	}
-	h := strings.ToLower(u.Hostname())
-	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
-		return nil
+	if scheme == "http" {
+		h := strings.ToLower(u.Hostname())
+		if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+			return nil
+		}
+		return fmt.Errorf("refusing to send XERHOOK_API_KEY over unencrypted http:// endpoint (%s); use https://", u.Redacted())
 	}
-	return fmt.Errorf("refusing to send XERHOOK_API_KEY over unencrypted http:// endpoint (%s); use https://", u.Redacted())
+	return fmt.Errorf("unsupported endpoint scheme %q (expected https://)", u.Scheme)
 }
 
 func callHostedAPI(reqURL, contentType string, body []byte, spendCap string, stdout, stderr io.Writer, httpClient *http.Client) int {
@@ -629,6 +637,13 @@ func callHostedAPI(reqURL, contentType string, body []byte, spendCap string, std
 	if err := validateEndpointSecurity(reqURL); err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: noRedirect}
+	} else {
+		clientCopy := *httpClient
+		clientCopy.CheckRedirect = noRedirect
+		httpClient = &clientCopy
 	}
 	req, err := http.NewRequest(http.MethodPost, reqURL, bytes.NewReader(body))
 	if err != nil {
@@ -848,9 +863,9 @@ func cmdMCP(stdin io.Reader, stdout, stderr io.Writer, httpClient *http.Client) 
 					if b, mErr := json.Marshal(resp); mErr == nil {
 						_, _ = fmt.Fprintf(stdout, "Content-Length: %d\r\n\r\n%s", len(b), b)
 					}
-				} else {
-					_ = enc.Encode(resp)
+					return 1
 				}
+				_ = enc.Encode(resp)
 				continue
 			}
 			fmt.Fprintf(stderr, "mcp read error: %v\n", err)

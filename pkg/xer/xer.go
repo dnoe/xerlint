@@ -125,7 +125,7 @@ func parseXERDocument(trimmed []byte, hadBOM bool, rawLen int, opts ParseOptions
 
 	commitTail := func() {
 		if pendingTailActive && len(pendingRow) > 0 {
-			pendingRow[len(pendingRow)-1] = pendingTail
+			pendingRow[len(pendingRow)-1] = bytes.Clone(pendingTail)
 		}
 		pendingTailActive = false
 	}

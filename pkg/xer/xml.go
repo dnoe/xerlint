@@ -17,6 +17,9 @@ const (
 	MaxXMLTokenSize       = 256 * 1024
 	MaxXMLAttrsPerElement = 64
 	MaxXMLAttrBytes       = 16384
+	MaxWBSDepth           = 64
+	MaxCalExceptionDays   = 20000
+	MaxDocExceptionDays   = 20000
 )
 
 func hasPrefixFoldASCII(b []byte, lowerTarget string) bool {
@@ -88,6 +91,13 @@ func xmlDeclaredLegacyCharset(b []byte) bool {
 
 // ParseMSPDIDocument streams an MS Project MSPDI XML document into the unified Document AST.
 func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
+	maxBytes := opts.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxScheduleBytes
+	}
+	if len(raw) > maxBytes {
+		return nil, fmt.Errorf("%w: %d bytes exceeds limit %d", ErrTooLarge, len(raw), maxBytes)
+	}
 	if err := ScanXMLFirewall(raw); err != nil {
 		return nil, err
 	}
@@ -102,11 +112,6 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		cleaned = trimmed
 	} else {
 		cleaned, encDiags, hadMojibake, encRepairs = ScanAndRepairEncoding(trimmed, opts.RepairMojibake)
-	}
-
-	maxBytes := opts.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = MaxScheduleBytes
 	}
 
 	doc := &Document{
@@ -214,6 +219,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		weekShifts    [7][]ShiftInterval
 		holidays      map[string]bool
 		workOverrides map[string]bool
+		excDays       int
 	}
 
 	var curTask *mspTask
@@ -247,10 +253,27 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		maxRows = MaxRows
 	}
 	totalRecords := 0
+	totalExcDays := 0
 	bumpRecords := func(kind string) error {
 		totalRecords++
 		if totalRecords > maxRows {
 			return fmt.Errorf("%w: XML %s record count exceeds %d", ErrTooLarge, kind, maxRows)
+		}
+		return nil
+	}
+	recordExcDay := func(cal *mspCal, dt string, isWork bool) error {
+		totalExcDays++
+		if totalExcDays > MaxDocExceptionDays {
+			return fmt.Errorf("%w: expanded calendar exception days exceed document limit %d", ErrTooLarge, MaxDocExceptionDays)
+		}
+		cal.excDays++
+		if cal.excDays > MaxCalExceptionDays {
+			return fmt.Errorf("%w: expanded calendar exception days exceed calendar limit %d", ErrTooLarge, MaxCalExceptionDays)
+		}
+		if isWork {
+			cal.workOverrides[dt] = true
+		} else {
+			cal.holidays[dt] = true
 		}
 		return nil
 	}
@@ -261,6 +284,9 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 			break
 		}
 		if err != nil {
+			if errors.Is(err, ErrTooLarge) {
+				return nil, err
+			}
 			line, _ := dec.InputPos()
 			doc.appendDiagnostic(Diagnostic{
 				Severity: SeverityError,
@@ -449,21 +475,20 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 						curExcWorking = val
 					}
 				case "Exception":
-					inException = false
-					if fromT, okF := ParseXERDate(curExcFrom); okF {
-						toT := fromT
-						if t2, okT := ParseXERDate(curExcTo); okT && !t2.Before(fromT) {
-							toT = t2
-						}
-						isWork := curExcWorking == "1" || strings.EqualFold(curExcWorking, "true")
-						startDay := time.Date(fromT.Year(), fromT.Month(), fromT.Day(), 0, 0, 0, 0, time.UTC)
-						endDay := time.Date(toT.Year(), toT.Month(), toT.Day(), 0, 0, 0, 0, time.UTC)
-						for d, steps := startDay, 0; !d.After(endDay) && steps < 366; d, steps = d.AddDate(0, 0, 1), steps+1 {
-							dt := d.Format("2006-01-02")
-							if isWork {
-								curCal.workOverrides[dt] = true
-							} else {
-								curCal.holidays[dt] = true
+					if parent == "Exceptions" || parent == "Calendar" {
+						inException = false
+						if fromT, okF := ParseXERDate(curExcFrom); okF {
+							toT := fromT
+							if t2, okT := ParseXERDate(curExcTo); okT && !t2.Before(fromT) {
+								toT = t2
+							}
+							isWork := curExcWorking == "1" || strings.EqualFold(curExcWorking, "true")
+							startDay := time.Date(fromT.Year(), fromT.Month(), fromT.Day(), 0, 0, 0, 0, time.UTC)
+							endDay := time.Date(toT.Year(), toT.Month(), toT.Day(), 0, 0, 0, 0, time.UTC)
+							for d, steps := startDay, 0; !d.After(endDay) && steps < 366; d, steps = d.AddDate(0, 0, 1), steps+1 {
+								if rErr := recordExcDay(curCal, d.Format("2006-01-02"), isWork); rErr != nil {
+									return nil, rErr
+								}
 							}
 						}
 					}
@@ -514,52 +539,58 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 						curWorkTo = val
 					}
 				case "WorkingTime":
-					if sMin, ok1 := parseHHMM(curWorkFrom); ok1 {
-						if eMin, ok2 := parseHHMM(curWorkTo); ok2 {
-							if iv, ok := makeShiftInterval(sMin, eMin); ok {
-								curWeekShifts = append(curWeekShifts, iv)
-							}
-						}
-					}
-					curWorkFrom = ""
-					curWorkTo = ""
-				case "WeekDay":
-					if curWeekday >= 1 && curWeekday <= 7 {
-						curCal.workdays[curWeekday-1] = curDayWorking
-						curCal.weekDaySet[curWeekday-1] = true
-						if curDayWorking && len(curWeekShifts) > 0 {
-							curCal.weekShifts[curWeekday-1] = normalizeShiftIntervals(curWeekShifts)
-						} else if !curDayWorking {
-							curCal.weekShifts[curWeekday-1] = nil
-						}
-					} else if curWeekday == 0 && curWDExcFrom != "" {
-						if fromT, okF := ParseXERDate(curWDExcFrom); okF {
-							toT := fromT
-							if t2, okT := ParseXERDate(curWDExcTo); okT && !t2.Before(fromT) {
-								toT = t2
-							}
-							startDay := time.Date(fromT.Year(), fromT.Month(), fromT.Day(), 0, 0, 0, 0, time.UTC)
-							endDay := time.Date(toT.Year(), toT.Month(), toT.Day(), 0, 0, 0, 0, time.UTC)
-							for d, steps := startDay, 0; !d.After(endDay) && steps < 366; d, steps = d.AddDate(0, 0, 1), steps+1 {
-								dt := d.Format("2006-01-02")
-								if curDayWorking {
-									curCal.workOverrides[dt] = true
-								} else {
-									curCal.holidays[dt] = true
+					if parent == "WorkingTimes" || parent == "WeekDay" {
+						if sMin, ok1 := parseHHMM(curWorkFrom); ok1 {
+							if eMin, ok2 := parseHHMM(curWorkTo); ok2 {
+								if iv, ok := makeShiftInterval(sMin, eMin); ok {
+									curWeekShifts = append(curWeekShifts, iv)
 								}
 							}
 						}
+						curWorkFrom = ""
+						curWorkTo = ""
 					}
-					curWeekShifts = nil
-					curWDExcFrom = ""
-					curWDExcTo = ""
+				case "WeekDay":
+					if parent == "WeekDays" || parent == "Calendar" {
+						if curWeekday >= 1 && curWeekday <= 7 {
+							curCal.workdays[curWeekday-1] = curDayWorking
+							curCal.weekDaySet[curWeekday-1] = true
+							if curDayWorking && len(curWeekShifts) > 0 {
+								curCal.weekShifts[curWeekday-1] = normalizeShiftIntervals(curWeekShifts)
+							} else if !curDayWorking {
+								curCal.weekShifts[curWeekday-1] = nil
+							}
+						} else if curWeekday == 0 && curWDExcFrom != "" {
+							if recErr := bumpRecords("Exception"); recErr != nil {
+								return nil, recErr
+							}
+							if fromT, okF := ParseXERDate(curWDExcFrom); okF {
+								toT := fromT
+								if t2, okT := ParseXERDate(curWDExcTo); okT && !t2.Before(fromT) {
+									toT = t2
+								}
+								startDay := time.Date(fromT.Year(), fromT.Month(), fromT.Day(), 0, 0, 0, 0, time.UTC)
+								endDay := time.Date(toT.Year(), toT.Month(), toT.Day(), 0, 0, 0, 0, time.UTC)
+								for d, steps := startDay, 0; !d.After(endDay) && steps < 366; d, steps = d.AddDate(0, 0, 1), steps+1 {
+									if rErr := recordExcDay(curCal, d.Format("2006-01-02"), curDayWorking); rErr != nil {
+										return nil, rErr
+									}
+								}
+							}
+						}
+						curWeekShifts = nil
+						curWDExcFrom = ""
+						curWDExcTo = ""
+					}
 				case "Calendar":
-					rawCals = append(rawCals, *curCal)
-					curCal = nil
+					if parent == "Calendars" {
+						rawCals = append(rawCals, *curCal)
+						curCal = nil
+					}
 				}
 
 			case curPred != nil:
-				if name == "PredecessorLink" {
+				if name == "PredecessorLink" && parent == "Task" {
 					curTask.preds = append(curTask.preds, *curPred)
 					curPred = nil
 				} else if parent == "PredecessorLink" {
@@ -576,7 +607,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 				}
 
 			case curTask != nil && inBaseline:
-				if name == "Baseline" {
+				if name == "Baseline" && parent == "Task" {
 					inBaseline = false
 					if curBaseNum == "0" || (curBaseNum == "" && !curTask.hasBase0 && curTask.baseStart == "" && curTask.baseFinish == "") {
 						curTask.baseStart = curBaseStart
@@ -597,7 +628,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 				}
 
 			case curTask != nil:
-				if name == "Task" {
+				if name == "Task" && parent == "Tasks" {
 					rawTasks = append(rawTasks, *curTask)
 					curTask = nil
 				} else if parent == "Task" {
@@ -660,7 +691,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 				}
 
 			case curRes != nil:
-				if name == "Resource" {
+				if name == "Resource" && parent == "Resources" {
 					rawRes = append(rawRes, *curRes)
 					curRes = nil
 				} else if parent == "Resource" {
@@ -681,7 +712,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 				}
 
 			case curAsgn != nil:
-				if name == "Assignment" {
+				if name == "Assignment" && parent == "Assignments" {
 					rawAsgn = append(rawAsgn, *curAsgn)
 					curAsgn = nil
 				} else if parent == "Assignment" {
@@ -730,7 +761,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 	for i := range rawCals {
 		rawCalByUID[rawCals[i].uid] = &rawCals[i]
 	}
-	resolveCal := func(rc *mspCal) ([7]bool, map[string]bool, map[string]bool) {
+	resolveCal := func(rc *mspCal) ([7]bool, [7][]ShiftInterval, map[string]bool, map[string]bool) {
 		var chain []*mspCal
 		seen := map[string]bool{}
 		for cur := rc; cur != nil && len(chain) < 8; {
@@ -745,6 +776,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 			cur = rawCalByUID[cur.baseCalUID]
 		}
 		var wd [7]bool
+		var ws [7][]ShiftInterval
 		var setMask [7]bool
 		exH := map[string]bool{}
 		exW := map[string]bool{}
@@ -755,8 +787,16 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 				if cur.weekDaySet[d] {
 					wd[d] = cur.workdays[d]
 					setMask[d] = true
+					if cur.workdays[d] && len(cur.weekShifts[d]) > 0 {
+						ws[d] = cur.weekShifts[d]
+					} else if !cur.workdays[d] {
+						ws[d] = nil
+					}
 				} else if !setMask[d] && cur.workdays[d] {
 					wd[d] = true
+					if len(cur.weekShifts[d]) > 0 {
+						ws[d] = cur.weekShifts[d]
+					}
 				}
 			}
 			for dt := range cur.holidays {
@@ -792,7 +832,7 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 				wd = [7]bool{false, true, true, true, true, true, false}
 			}
 		}
-		return wd, exH, exW
+		return wd, ws, exH, exW
 	}
 
 	defaultCalID := ""
@@ -806,15 +846,15 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 
 	for idx := range rawCals {
 		rc := &rawCals[idx]
-		wd, exH, exW := resolveCal(rc)
+		wd, resWS, exH, exW := resolveCal(rc)
 		var wm [7]int64
 		var ws [7][]ShiftInterval
 		var totalDayMin int64
 		var workDayCount int64
 		for d := 0; d < 7; d++ {
 			if wd[d] {
-				if len(rc.weekShifts[d]) > 0 {
-					ws[d] = rc.weekShifts[d]
+				if len(resWS[d]) > 0 {
+					ws[d] = resWS[d]
 					wm[d] = sumShiftIntervalMinutes(ws[d])
 				} else {
 					wm[d] = minutesPerDay
@@ -854,39 +894,57 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 		ProjNode:  true,
 	})
 	wbsIdxByCode := map[string]int{}
-	var ensureWBS func(code, title string) string
-	ensureWBS = func(code, title string) string {
+	ensureWBS := func(code, title string) (string, error) {
 		code = strings.TrimSpace(code)
 		if code == "" || code == "0" {
-			return "1"
+			return "1", nil
 		}
 		if idx, ok := wbsIdxByCode[code]; ok {
 			if title != "" && doc.WBS[idx].Name == code {
 				doc.WBS[idx].Name = title
 			}
-			return doc.WBS[idx].WBSID
+			return doc.WBS[idx].WBSID, nil
 		}
-		parentID := "1"
-		if dot := strings.LastIndexByte(code, '.'); dot > 0 {
-			parentCode := code[:dot]
-			if parentCode != "" && parentCode != code {
-				parentID = ensureWBS(parentCode, parentCode)
+		// Count dot segments iteratively without allocating prefixes to prevent WBS OOM DoS.
+		var prefixEnds []int
+		for i := 0; i < len(code); i++ {
+			if code[i] == '.' && i > 0 {
+				prefixEnds = append(prefixEnds, i)
+				if len(prefixEnds) >= MaxWBSDepth {
+					return "", fmt.Errorf("%w: MSPDI WBS depth exceeds maximum %d", ErrTooLarge, MaxWBSDepth)
+				}
 			}
 		}
-		wbsID := "WBS-" + code
-		name := title
-		if name == "" {
-			name = code
+		prefixEnds = append(prefixEnds, len(code))
+		parentID := "1"
+		for idx, end := range prefixEnds {
+			segCode := code[:end]
+			if existingIdx, ok := wbsIdxByCode[segCode]; ok {
+				if idx == len(prefixEnds)-1 && title != "" && doc.WBS[existingIdx].Name == segCode {
+					doc.WBS[existingIdx].Name = title
+				}
+				parentID = doc.WBS[existingIdx].WBSID
+				continue
+			}
+			if recErr := bumpRecords("WBS"); recErr != nil {
+				return "", recErr
+			}
+			wbsID := "WBS-" + segCode
+			name := segCode
+			if idx == len(prefixEnds)-1 && title != "" {
+				name = title
+			}
+			wbsIdxByCode[segCode] = len(doc.WBS)
+			doc.WBS = append(doc.WBS, WBS{
+				WBSID:       wbsID,
+				ProjID:      proj.ProjID,
+				ParentWBSID: parentID,
+				ShortName:   segCode,
+				Name:        name,
+			})
+			parentID = wbsID
 		}
-		wbsIdxByCode[code] = len(doc.WBS)
-		doc.WBS = append(doc.WBS, WBS{
-			WBSID:       wbsID,
-			ProjID:      proj.ProjID,
-			ParentWBSID: parentID,
-			ShortName:   code,
-			Name:        name,
-		})
-		return wbsID
+		return parentID, nil
 	}
 	// Identify excluded tasks (UID=0 project root, IsNull=1 blank rows, Active=0 inactive tasks, ExternalTask=1 stubs)
 	// and precompute successor presence for Finish Milestone classification.
@@ -916,7 +974,9 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 	// Pre-register summary tasks so WBS titles prefer summary task names.
 	for _, rt := range rawTasks {
 		if validTaskUIDs[rt.uid] && rt.summary && rt.wbs != "" {
-			ensureWBS(rt.wbs, firstNonEmptyStr(rt.name, rt.wbs))
+			if _, wErr := ensureWBS(rt.wbs, firstNonEmptyStr(rt.name, rt.wbs)); wErr != nil {
+				return nil, wErr
+			}
 		}
 	}
 
@@ -1039,7 +1099,10 @@ func ParseMSPDIDocument(raw []byte, opts ParseOptions) (*Document, error) {
 			code = "MSP-" + rt.uid
 		}
 
-		wbsID := ensureWBS(rt.wbs, "")
+		wbsID, wErr := ensureWBS(rt.wbs, "")
+		if wErr != nil {
+			return nil, wErr
+		}
 		doc.Tasks = append(doc.Tasks, Task{
 			TaskID:            rt.uid,
 			ProjID:            proj.ProjID,

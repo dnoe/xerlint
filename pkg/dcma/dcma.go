@@ -381,28 +381,60 @@ func Assess(doc *xer.Document, opts Options) Report {
 		return dataDate
 	}
 
+	addSat := func(a, b int64) int64 {
+		if b > 0 && a > math.MaxInt64-b {
+			return math.MaxInt64
+		}
+		if b < 0 && a < math.MinInt64-b {
+			return math.MinInt64
+		}
+		return a + b
+	}
+	scaleDivRoundSat := func(v, mul, div int64) int64 {
+		if v == 0 || mul == 0 || div <= 0 {
+			return 0
+		}
+		neg := v < 0
+		var av uint64
+		if neg {
+			av = uint64(-(v + 1)) + 1
+		} else {
+			av = uint64(v)
+		}
+		umul := uint64(mul)
+		udiv := uint64(div)
+		q := av / udiv
+		r := av % udiv
+		if q > uint64(math.MaxInt64)/umul {
+			if neg {
+				return math.MinInt64
+			}
+			return math.MaxInt64
+		}
+		hi := q * umul
+		var lo uint64
+		if r > (math.MaxUint64-udiv/2)/umul {
+			lo = (r/udiv)*umul + ((r%udiv)*umul+udiv/2)/udiv
+		} else {
+			lo = (r*umul + udiv/2) / udiv
+		}
+		if hi > uint64(math.MaxInt64)-lo {
+			if neg {
+				return math.MinInt64
+			}
+			return math.MaxInt64
+		}
+		res := int64(hi + lo)
+		if neg {
+			return -res
+		}
+		return res
+	}
 	toDaysE4 := func(mins, mpd int64) int64 {
 		if mpd <= 0 {
 			mpd = 480
 		}
-		if mins == 0 {
-			return 0
-		}
-		neg := mins < 0
-		am := mins
-		if neg {
-			am = -am
-		}
-		var out int64
-		if am > (math.MaxInt64-mpd/2)/10000 {
-			out = (am/mpd)*10000 + ((am%mpd)*10000+mpd/2)/mpd
-		} else {
-			out = (am*10000 + mpd/2) / mpd
-		}
-		if neg {
-			return -out
-		}
-		return out
+		return scaleDivRoundSat(mins, 10000, mpd)
 	}
 
 	for _, t := range doc.Tasks {
@@ -786,13 +818,11 @@ func Assess(doc *xer.Document, opts Options) Report {
 	cpliApp := cplDaysE4 > 0
 	var cpliE4 int64 = 10000
 	if cpliApp {
-		num := cplDaysE4 + projFloatDaysE4
+		num := addSat(cplDaysE4, projFloatDaysE4)
 		if num < 0 {
 			cpliE4 = 0
-		} else if num > (math.MaxInt64-cplDaysE4/2)/10000 {
-			cpliE4 = (num/cplDaysE4)*10000 + ((num%cplDaysE4)*10000+cplDaysE4/2)/cplDaysE4
 		} else {
-			cpliE4 = (num*10000 + cplDaysE4/2) / cplDaysE4
+			cpliE4 = scaleDivRoundSat(num, 10000, cplDaysE4)
 		}
 	}
 	m13 := Metric{
@@ -936,25 +966,63 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 	}
 
 	const cptDayScale int64 = 144000
+	addSat := func(a, b int64) int64 {
+		if b > 0 && a > math.MaxInt64-b {
+			return math.MaxInt64
+		}
+		if b < 0 && a < math.MinInt64-b {
+			return math.MinInt64
+		}
+		return a + b
+	}
+	subSat := func(a, b int64) int64 {
+		if b == math.MinInt64 {
+			if a >= 0 {
+				return math.MaxInt64
+			}
+			return a - b
+		}
+		return addSat(a, -b)
+	}
 	scaleDivRound := func(v, mul, div int64) int64 {
-		if v == 0 || div <= 0 {
+		if v == 0 || mul == 0 || div <= 0 {
 			return 0
 		}
 		neg := v < 0
-		av := v
+		var av uint64
 		if neg {
-			av = -av
-		}
-		var out int64
-		if av > (math.MaxInt64-div/2)/mul {
-			out = (av/div)*mul + ((av%div)*mul+div/2)/div
+			av = uint64(-(v + 1)) + 1
 		} else {
-			out = (av*mul + div/2) / div
+			av = uint64(v)
 		}
+		umul := uint64(mul)
+		udiv := uint64(div)
+		q := av / udiv
+		r := av % udiv
+		if q > uint64(math.MaxInt64)/umul {
+			if neg {
+				return math.MinInt64
+			}
+			return math.MaxInt64
+		}
+		hi := q * umul
+		var lo uint64
+		if r > (math.MaxUint64-udiv/2)/umul {
+			lo = (r/udiv)*umul + ((r%udiv)*umul+udiv/2)/udiv
+		} else {
+			lo = (r*umul + udiv/2) / udiv
+		}
+		if hi > uint64(math.MaxInt64)-lo {
+			if neg {
+				return math.MinInt64
+			}
+			return math.MaxInt64
+		}
+		res := int64(hi + lo)
 		if neg {
-			return -out
+			return -res
 		}
-		return out
+		return res
 	}
 	minToTicks := func(mins, mpd int64) int64 {
 		return scaleDivRound(mins, cptDayScale, mpd)
@@ -1033,15 +1101,20 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 		return minToTicks(mins, taskMPD(id))
 	}
 
+	startOffset := make(map[string]int64, len(order))
+	for _, id := range order {
+		startOffset[id] = taskStartOffsetTicks(id)
+	}
+
 	forwardPass := func(boostID string, boostTicks int64, pinBaseES, pinBaseEF map[string]int64, measureSeeds map[string]bool) (makespan int64, es map[string]int64, ef map[string]int64, blockedBy string) {
 		es = make(map[string]int64, len(order))
 		ef = make(map[string]int64, len(order))
 		for _, id := range order {
 			dur := taskDurTicks(id)
 			if id == boostID {
-				dur += boostTicks
+				dur = addSat(dur, boostTicks)
 			}
-			start := taskStartOffsetTicks(id)
+			start := startOffset[id]
 			for _, pe := range preds[id] {
 				pID := pe.succID
 				pES := es[pID]
@@ -1050,13 +1123,13 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 				var reqStart int64
 				switch pe.predType {
 				case "PR_SS":
-					reqStart = pES + lagTicks
+					reqStart = addSat(pES, lagTicks)
 				case "PR_FF":
-					reqStart = pEF + lagTicks - dur
+					reqStart = subSat(addSat(pEF, lagTicks), dur)
 				case "PR_SF":
-					reqStart = pES + lagTicks - dur
+					reqStart = subSat(addSat(pES, lagTicks), dur)
 				default: // PR_FS
-					reqStart = pEF + lagTicks
+					reqStart = addSat(pEF, lagTicks)
 				}
 				if reqStart > start {
 					start = reqStart
@@ -1074,11 +1147,11 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 					}
 				}
 			}
-			finish := start + dur
+			finish := addSat(start, dur)
 			if pinBaseEF != nil {
 				if c, ok := pinsFinishConstraint(active[id]); ok && finish > pinBaseEF[id] {
 					finish = pinBaseEF[id]
-					start = finish - dur
+					start = subSat(finish, dur)
 					if blockedBy == "" {
 						code := active[id].TaskCode
 						if code == "" {
@@ -1115,7 +1188,7 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 	}
 
 	startPinned := func(v string) bool {
-		if baseES[v] == 0 {
+		if baseES[v] == startOffset[v] {
 			return true
 		}
 		for _, pe := range preds[v] {
