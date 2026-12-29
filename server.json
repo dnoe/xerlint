@@ -32,5 +32,11 @@
         }
       ]
     }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://xerhook.dev/mcp"
+    }
   ]
 }
