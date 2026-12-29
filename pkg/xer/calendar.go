@@ -126,7 +126,22 @@ func parseCalendarDataFull(raw string, dayHoursE4 int64) (
 }
 
 func extractSectionBlock(raw, section string) string {
-	idx := strings.Index(raw, section)
+	idx := -1
+	offset := 0
+	for offset < len(raw) {
+		rel := strings.Index(raw[offset:], section)
+		if rel < 0 {
+			break
+		}
+		cand := offset + rel
+		prevOK := cand == 0 || raw[cand-1] == '|' || raw[cand-1] == '('
+		nextOK := cand+len(section) < len(raw) && raw[cand+len(section)] == '('
+		if prevOK && nextOK {
+			idx = cand
+			break
+		}
+		offset = cand + len(section)
+	}
 	if idx < 0 {
 		return ""
 	}

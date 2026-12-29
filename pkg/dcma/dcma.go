@@ -831,7 +831,7 @@ func Assess(doc *xer.Document, opts Options) Report {
 		Category:    "cpm",
 		Applicable:  cpliApp,
 		Pass:        !cpliApp || cpliE4 >= opts.MinCPLIE4,
-		Numerator:   cplMin + rep.ProjectFloatMinutes,
+		Numerator:   addSat(cplMin, rep.ProjectFloatMinutes),
 		Denominator: cplMin,
 		IndexE4:     cpliE4,
 		Target:      ">= " + xer.FormatScaledInt64(opts.MinCPLIE4, 4),
@@ -1196,11 +1196,11 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 			lagTicks := minToTicks(pe.lagMin, taskMPD(u))
 			switch pe.predType {
 			case "PR_SS":
-				if baseES[u]+lagTicks == baseES[v] {
+				if addSat(baseES[u], lagTicks) == baseES[v] {
 					return true
 				}
 			case "PR_FS", "":
-				if baseEF[u]+lagTicks == baseES[v] {
+				if addSat(baseEF[u], lagTicks) == baseES[v] {
 					return true
 				}
 			}
@@ -1266,11 +1266,11 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 				lagTicks := minToTicks(pe.lagMin, taskMPD(u))
 				switch pe.predType {
 				case "PR_FF":
-					if baseEF[u]+lagTicks == baseEF[v] {
+					if addSat(baseEF[u], lagTicks) == baseEF[v] {
 						enqueueEvent(u, true)
 					}
 				case "PR_SF":
-					if baseES[u]+lagTicks == baseEF[v] {
+					if addSat(baseES[u], lagTicks) == baseEF[v] {
 						enqueueEvent(u, false)
 					}
 				}
@@ -1288,11 +1288,11 @@ func runCriticalPathTest(doc *xer.Document, defaultCal *xer.Calendar, calMap map
 				lagTicks := minToTicks(pe.lagMin, taskMPD(u))
 				switch pe.predType {
 				case "PR_FS", "":
-					if baseEF[u]+lagTicks == baseES[v] {
+					if addSat(baseEF[u], lagTicks) == baseES[v] {
 						enqueueEvent(u, true)
 					}
 				case "PR_SS":
-					if baseES[u]+lagTicks == baseES[v] {
+					if addSat(baseES[u], lagTicks) == baseES[v] {
 						enqueueEvent(u, false)
 					}
 				}

@@ -331,7 +331,7 @@ func RedactXER(raw []byte, opts Options) ([]byte, Summary, error) {
 
 		if !sawHeader {
 			hdrTrimmed := strings.TrimLeft(line, " \t")
-			if !strings.HasPrefix(hdrTrimmed, "ERMHDR\t") {
+			if !strings.HasPrefix(hdrTrimmed, "ERMHDR\t") && hdrTrimmed != "ERMHDR" {
 				return nil, Summary{}, xer.ErrUnknownDialect
 			}
 			sawHeader = true

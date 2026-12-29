@@ -905,7 +905,7 @@ func CleanXERStream(r io.Reader, w io.Writer, opts CleanOptions) (CleanReport, e
 		lineNum      int
 	)
 
-	writeKeptLine := func(line []byte) error {
+	writeKeptLine := func(line []byte, hasNewline bool) error {
 		if opts.RepairMojibake && !utf8.Valid(line) {
 			line = decodeCP1252(line)
 			rep.MojibakeRepaired = true
@@ -913,10 +913,14 @@ func CleanXERStream(r io.Reader, w io.Writer, opts CleanOptions) (CleanReport, e
 		if _, err := bw.Write(line); err != nil {
 			return err
 		}
-		if err := bw.WriteByte('\n'); err != nil {
-			return err
+		if hasNewline {
+			if err := bw.WriteByte('\n'); err != nil {
+				return err
+			}
+			rep.OutputBytes += len(line) + 1
+		} else {
+			rep.OutputBytes += len(line)
 		}
-		rep.OutputBytes += len(line) + 1
 		return nil
 	}
 
@@ -931,6 +935,7 @@ func CleanXERStream(r io.Reader, w io.Writer, opts CleanOptions) (CleanReport, e
 		lineNum++
 		rep.InputBytes += len(rawLine)
 
+		hasNewline := bytes.HasSuffix(rawLine, []byte{'\n'})
 		line := bytes.TrimSuffix(rawLine, []byte{'\n'})
 		line = bytes.TrimSuffix(line, []byte{'\r'})
 
@@ -959,20 +964,20 @@ func CleanXERStream(r io.Reader, w io.Writer, opts CleanOptions) (CleanReport, e
 				continue
 			}
 			ws := bytes.TrimLeft(line, " \t")
-			if !bytes.HasPrefix(ws, []byte("ERMHDR")) {
+			if !bytes.HasPrefix(ws, []byte("ERMHDR\t")) && !bytes.Equal(ws, []byte("ERMHDR")) {
 				return CleanReport{}, ErrUnknownDialect
 			}
 			sawHeader = true
 			for _, ll := range leadingLines {
-				if wErr := writeKeptLine(ll); wErr != nil {
+				if wErr := writeKeptLine(ll, true); wErr != nil {
 					return CleanReport{}, wErr
 				}
 			}
 			leadingLines = nil
 		}
 
-		if bytes.HasPrefix(line, []byte("%T\t")) {
-			curTable = strings.TrimSpace(string(line[3:]))
+		if len(line) >= 3 && line[0] == '%' && (line[1] == 'T' || line[1] == 't') && line[2] == '\t' {
+			curTable = strings.ToUpper(strings.TrimSpace(string(line[3:])))
 			skipTable = (opts.StripPOBS && curTable == "POBS") || (opts.StripRiskType && curTable == "RISKTYPE")
 		} else if isEOFMarker(line) {
 			curTable = ""
@@ -980,20 +985,25 @@ func CleanXERStream(r io.Reader, w io.Writer, opts CleanOptions) (CleanReport, e
 		}
 
 		if skipTable {
+			nl := 0
+			if hasNewline {
+				nl = 1
+			}
+			isRow := len(line) >= 3 && line[0] == '%' && (line[1] == 'R' || line[1] == 'r') && line[2] == '\t'
 			switch curTable {
 			case "POBS":
-				if bytes.HasPrefix(line, []byte("%R\t")) {
+				if isRow {
 					rep.POBSRowsRemoved++
 				}
-				rep.POBSBytesRemoved += len(line) + 1
+				rep.POBSBytesRemoved += len(line) + nl
 			case "RISKTYPE":
-				if bytes.HasPrefix(line, []byte("%R\t")) {
+				if isRow {
 					rep.RiskTypeRowsRemoved++
 				}
-				rep.RiskTypeBytesRemoved += len(line) + 1
+				rep.RiskTypeBytesRemoved += len(line) + nl
 			}
 		} else {
-			if wErr := writeKeptLine(line); wErr != nil {
+			if wErr := writeKeptLine(line, hasNewline); wErr != nil {
 				return CleanReport{}, wErr
 			}
 		}
